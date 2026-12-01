@@ -5,11 +5,16 @@ mod components;
 mod create;
 pub mod diff_view;
 mod editor_comments;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_github;
 pub mod overview;
 pub mod panel;
 pub mod pull_request;
 mod sign_in;
 pub mod store;
+
+#[cfg(test)]
+mod pull_request_tests;
 
 use std::sync::Arc;
 

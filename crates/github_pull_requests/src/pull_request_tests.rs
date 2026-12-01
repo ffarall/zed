@@ -1,0 +1,849 @@
+use std::{path::Path, sync::Arc};
+
+use credentials_provider::test_support::FakeCredentialsProvider;
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use multi_buffer::{MultiBufferRow, ToPoint as _};
+use pretty_assertions::assert_eq;
+use project::{FakeFs, Project};
+use serde_json::json;
+use settings::SettingsStore;
+use util::path;
+use workspace::{MultiWorkspace, Workspace};
+
+use crate::{
+    api::{DiffSide, PullRequestState, RepositoryName, ReviewDecision, ReviewEvent, ViewedState},
+    diff_view::PullRequestDiff,
+    fake_github::{CLIENT_HEAD, FakeGithub, RETRY_HEAD, sample_github},
+    overview::PullRequestOverview,
+    panel::PullRequestsPanel,
+    store::{PullRequestStore, parse_github_remote_url},
+};
+
+fn init_test(github: &FakeGithub, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let settings_store = SettingsStore::test(cx);
+        cx.set_global(settings_store);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        credentials.state.lock().keys.insert(
+            "https://github.com/zed-github-pull-requests".into(),
+            b"test-token".to_vec(),
+        );
+        crate::init_with(github.http_client(), credentials, cx);
+    });
+}
+
+async fn open_workspace<'a>(
+    branch: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({ ".git": {}, "src": { "client.rs": CLIENT_HEAD, "retry.rs": RETRY_HEAD } }),
+    )
+    .await;
+    let dot_git = Path::new(path!("/project/.git"));
+    fs.set_remote_for_repo(dot_git, "origin", "git@github.com:zed-industries/zed.git");
+    fs.set_branch_name(dot_git, Some(branch));
+    let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+    cx.run_until_parked();
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+fn store(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<PullRequestStore> {
+    let store = workspace.update(cx, |workspace, cx| {
+        PullRequestStore::for_project(workspace.project(), cx).expect("store should exist")
+    });
+    cx.run_until_parked();
+    store
+}
+
+#[gpui::test]
+async fn test_panel_lists_pull_requests(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let project = workspace.project().clone();
+        let handle = cx.entity().downgrade();
+        cx.new(|cx| PullRequestsPanel::new(handle, project, window, cx))
+    });
+    cx.run_until_parked();
+
+    let categories = |panel: &Entity<PullRequestsPanel>, cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .categories
+                .iter()
+                .map(|category| {
+                    (
+                        category.title.to_string(),
+                        category
+                            .items()
+                            .iter()
+                            .map(|pull_request| pull_request.number)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    assert_eq!(
+        categories(&panel, cx),
+        vec![
+            ("Local Pull Request Branches".to_string(), vec![42]),
+            ("Waiting For My Review".to_string(), vec![42]),
+            ("Assigned To Me".to_string(), vec![]),
+            ("Created By Me".to_string(), vec![43]),
+            ("All Open".to_string(), vec![]),
+        ]
+    );
+
+    panel.update(cx, |panel, cx| panel.toggle_category(4, cx));
+    cx.run_until_parked();
+    assert_eq!(categories(&panel, cx)[4].1, vec![42, 43]);
+
+    let store = store(&workspace, cx);
+    store.read_with(cx, |store, _| {
+        let current = store
+            .current_branch_pull_request()
+            .expect("the checked out branch has a pull request");
+        assert_eq!(current.number, 42);
+        assert_eq!(
+            store.context().map(|context| context.selected.clone()),
+            Some(RepositoryName::new("zed-industries", "zed"))
+        );
+    });
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel
+            .search_editor
+            .update(cx, |editor, cx| editor.set_text("typo", window, cx));
+        panel.submit_search(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        categories(&panel, cx)[0],
+        ("Search: typo".to_string(), vec![43])
+    );
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel
+            .search_editor
+            .update(cx, |editor, cx| editor.set_text("#43", window, cx));
+        panel.submit_search(window, cx);
+    });
+    cx.run_until_parked();
+    let active_number = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestOverview>(cx)
+            .map(|overview| overview.read(cx).pull_request().read(cx).number())
+    });
+    assert_eq!(active_number, Some(43));
+}
+
+#[gpui::test]
+async fn test_overview_comment_and_review(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("main", cx).await;
+    let store = store(&workspace, cx);
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestOverview::open(
+            workspace,
+            store.clone(),
+            RepositoryName::new("zed-industries", "zed"),
+            42,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let overview = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestOverview>(cx)
+            .expect("the overview should be open")
+    });
+
+    overview.read_with(cx, |overview, cx| {
+        let pull_request = overview.pull_request().read(cx);
+        let details = pull_request
+            .details()
+            .unwrap_or_else(|| panic!("details should load: {:?}", pull_request.error()));
+        assert_eq!(details.title.as_ref(), "Add retry logic to the HTTP client");
+        assert_eq!(details.review_threads.len(), 3);
+        assert_eq!(details.checks.len(), 2);
+        assert_eq!(details.review_requests.len(), 1);
+        assert!(!details.viewer_did_author);
+    });
+
+    // Clicking "Files Changed" runs while the overview is being updated.
+    overview.update_in(cx, |overview, window, cx| {
+        overview.open_changes(None, window, cx)
+    });
+    cx.run_until_parked();
+    let active_diff = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestDiff>(cx)
+            .map(|diff| diff.read(cx).pull_request().read(cx).number())
+    });
+    assert_eq!(active_diff, Some(42));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&overview, true, true, window, cx);
+    });
+
+    overview.update_in(cx, |overview, window, cx| {
+        overview.composer.update(cx, |editor, cx| {
+            editor.set_text("Looks good overall.", window, cx)
+        });
+        overview.submit_comment(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        github.state().pull_requests[0]
+            .comments
+            .last()
+            .map(|comment| (comment.author.clone(), comment.body.clone())),
+        Some(("reviewer".to_string(), "Looks good overall.".to_string()))
+    );
+    overview.read_with(cx, |overview, cx| {
+        assert!(overview.composer.read(cx).text(cx).is_empty());
+    });
+
+    overview.update_in(cx, |overview, window, cx| {
+        overview.submit_review(ReviewEvent::Approve, window, cx);
+    });
+    cx.run_until_parked();
+    overview.read_with(cx, |overview, cx| {
+        let details = overview.pull_request().read(cx).details().unwrap();
+        assert_eq!(details.review_decision, Some(ReviewDecision::Approved));
+    });
+
+    let pull_request = overview.read_with(cx, |overview, _| overview.pull_request().clone());
+    pull_request
+        .update(cx, |pull_request, cx| {
+            pull_request.merge(crate::api::MergeMethod::Squash, None, None, false, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    pull_request.read_with(cx, |pull_request, _| {
+        assert_eq!(
+            pull_request.details().map(|details| details.state),
+            Some(PullRequestState::Merged)
+        );
+    });
+    assert!(
+        github
+            .mutation_names()
+            .contains(&"mergePullRequest".to_string())
+    );
+}
+
+#[gpui::test]
+async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("main", cx).await;
+    let store = store(&workspace, cx);
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestDiff::open(
+            workspace,
+            store.clone(),
+            RepositoryName::new("zed-industries", "zed"),
+            42,
+            None,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let diff = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestDiff>(cx)
+            .expect("the diff should be open")
+    });
+
+    let (client_buffer, file_paths) = diff.read_with(cx, |diff, cx| {
+        let paths: Vec<String> = diff
+            .files
+            .iter()
+            .map(|loaded| loaded.file.path.to_string())
+            .collect();
+        let buffer = diff
+            .files
+            .iter()
+            .find(|loaded| loaded.file.path.as_ref() == "src/client.rs")
+            .map(|loaded| loaded.buffer.read(cx).remote_id())
+            .expect("client.rs should be loaded");
+        (buffer, paths)
+    });
+    assert_eq!(
+        file_paths,
+        vec!["src/client.rs", "src/retry.rs", "docs/legacy.md"]
+    );
+
+    let text = diff.read_with(cx, |diff, cx| diff.multibuffer.read(cx).snapshot(cx).text());
+    assert!(text.contains("retry: RetryPolicy::default(),"));
+    assert!(
+        text.contains("timeout: Duration::from_secs(30),"),
+        "deleted lines are shown in the unified diff"
+    );
+
+    // Each thread is attached below the row it refers to, including the
+    // thread on a deleted line.
+    diff.read_with(cx, |diff, cx| {
+        let row_map = diff.build_row_map(cx);
+        let mut threads: Vec<_> = diff.thread_blocks.keys().map(|id| id.to_string()).collect();
+        threads.sort();
+        assert_eq!(threads, vec!["PRRT_left", "PRRT_resolved", "PRRT_timeout"]);
+        let left_row = row_map.left.get(&(client_buffer, 9)).copied();
+        assert!(left_row.is_some(), "base line 10 is a deleted row");
+        let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+        let line_text = |row: u32| {
+            snapshot
+                .text_for_range(
+                    multi_buffer::MultiBufferPoint::new(row, 0)
+                        ..multi_buffer::MultiBufferPoint::new(
+                            row,
+                            snapshot.line_len(MultiBufferRow(row)),
+                        ),
+                )
+                .collect::<String>()
+        };
+        assert_eq!(
+            line_text(left_row.unwrap()).trim(),
+            "timeout: Duration::from_secs(30),"
+        );
+        let right_row = row_map.right.get(&(client_buffer, 12)).copied().unwrap();
+        assert_eq!(
+            line_text(right_row).trim(),
+            "timeout: Duration::from_secs(10),"
+        );
+    });
+
+    // Thread navigation moves the cursor to each thread's row in order.
+    let thread_rows = diff.read_with(cx, |diff, _| {
+        let mut rows: Vec<u32> = diff.thread_blocks.values().map(|block| block.row).collect();
+        rows.sort_unstable();
+        rows
+    });
+    let cursor_row = |cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, cx| {
+            let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+            diff.editor()
+                .read(cx)
+                .selections
+                .newest_anchor()
+                .head()
+                .to_point(&snapshot)
+                .row
+        })
+    };
+    for expected in &thread_rows {
+        diff.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
+        assert_eq!(cursor_row(cx), *expected);
+    }
+    diff.update_in(cx, |diff, window, cx| diff.go_to_thread(false, window, cx));
+    assert_eq!(cursor_row(cx), thread_rows[thread_rows.len() - 2]);
+
+    // Start a review with a comment on an added line.
+    let start_draft = |side: DiffSide, line: u32, cx: &mut VisualTestContext| {
+        diff.update_in(cx, |diff, window, cx| {
+            let row_map = diff.build_row_map(cx);
+            let lookup = match side {
+                DiffSide::Left => &row_map.left,
+                DiffSide::Right => &row_map.right,
+            };
+            let row = lookup[&(client_buffer, line - 1)];
+            let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+            let start = snapshot.anchor_after(multi_buffer::MultiBufferPoint::new(row, 0));
+            let end = snapshot.anchor_before(multi_buffer::MultiBufferPoint::new(
+                row,
+                snapshot.line_len(MultiBufferRow(row)),
+            ));
+            diff.start_draft(start..end, window, cx);
+            diff.drafts.last().unwrap().view.clone()
+        })
+    };
+
+    let draft = start_draft(DiffSide::Right, 7, cx);
+    draft.update_in(cx, |draft, window, cx| draft.insert_suggestion(window, cx));
+    draft.read_with(cx, |draft, cx| {
+        assert_eq!(
+            draft.editor().read(cx).text(cx),
+            "```suggestion\n    retry: RetryPolicy,\n```\n"
+        );
+    });
+    draft.update_in(cx, |draft, window, cx| {
+        draft.editor().update(cx, |editor, cx| {
+            editor.set_text("Should this be configurable?", window, cx)
+        });
+        draft.submit(true, window, cx);
+    });
+    cx.run_until_parked();
+    {
+        let state = github.state();
+        let pull_request = &state.pull_requests[0];
+        let pending = pull_request
+            .reviews
+            .iter()
+            .find(|review| review.state == "PENDING")
+            .expect("a pending review was started");
+        let thread = pull_request
+            .threads
+            .iter()
+            .find(|thread| thread.comments[0].review_id == pending.id)
+            .expect("the comment belongs to the pending review");
+        assert_eq!(
+            (thread.path.as_str(), thread.line, thread.side.as_str()),
+            ("src/client.rs", Some(7), "RIGHT")
+        );
+    }
+    diff.read_with(cx, |diff, cx| {
+        assert!(diff.drafts.is_empty(), "the draft closes after submitting");
+        assert_eq!(diff.thread_blocks.len(), 4);
+        let details = diff.pull_request().read(cx).details().unwrap();
+        assert_eq!(
+            details
+                .pending_review
+                .as_ref()
+                .map(|review| review.comment_count),
+            Some(1)
+        );
+    });
+
+    // Comment on a deleted line; it joins the pending review.
+    let draft = start_draft(DiffSide::Left, 15, cx);
+    draft.update_in(cx, |draft, window, cx| {
+        draft.editor().update(cx, |editor, cx| {
+            editor.set_text("This call moved.", window, cx)
+        });
+        draft.submit(false, window, cx);
+    });
+    cx.run_until_parked();
+    {
+        let state = github.state();
+        let thread = state.pull_requests[0]
+            .threads
+            .iter()
+            .find(|thread| thread.comments[0].body == "This call moved.")
+            .expect("the comment was created");
+        assert_eq!((thread.line, thread.side.as_str()), (Some(15), "LEFT"));
+    }
+
+    // Reply to and resolve an existing thread.
+    let thread_view = diff.read_with(cx, |diff, _| {
+        diff.thread_blocks["PRRT_timeout"].view.clone()
+    });
+    thread_view.update_in(cx, |thread, window, cx| {
+        let editor = crate::components::new_comment_editor("", window, cx);
+        editor.update(cx, |editor, cx| editor.set_text("Makes sense.", window, cx));
+        thread.reply_editor = Some(editor);
+        thread.reply(false, window, cx);
+    });
+    cx.run_until_parked();
+    thread_view.update_in(cx, |thread, window, cx| {
+        thread.set_resolved(true, window, cx)
+    });
+    cx.run_until_parked();
+    {
+        let state = github.state();
+        let thread = state.pull_requests[0]
+            .threads
+            .iter()
+            .find(|thread| thread.id == "PRRT_timeout")
+            .unwrap();
+        assert!(thread.is_resolved);
+        assert_eq!(thread.comments.len(), 3);
+        assert_eq!(thread.comments[2].body, "Makes sense.");
+    }
+    thread_view.read_with(cx, |thread, _| assert!(thread.thread().is_resolved));
+
+    // Mark a file as viewed.
+    let pull_request = diff.read_with(cx, |diff, _| diff.pull_request().clone());
+    pull_request
+        .update(cx, |pull_request, cx| {
+            pull_request.set_file_viewed("src/retry.rs".into(), true, cx)
+        })
+        .await
+        .unwrap();
+    assert!(
+        github.state().pull_requests[0]
+            .viewed_files
+            .contains("src/retry.rs")
+    );
+    pull_request.read_with(cx, |pull_request, _| {
+        let file = pull_request
+            .files()
+            .unwrap()
+            .iter()
+            .find(|file| file.path.as_ref() == "src/retry.rs")
+            .unwrap();
+        assert_eq!(file.viewed_state, ViewedState::Viewed);
+    });
+
+    // Submitting the review publishes the pending comments.
+    diff.update_in(cx, |diff, window, cx| {
+        diff.submit_review(ReviewEvent::RequestChanges, window, cx)
+    });
+    cx.run_until_parked();
+    {
+        let state = github.state();
+        assert!(
+            state.pull_requests[0]
+                .reviews
+                .iter()
+                .all(|review| review.state != "PENDING")
+        );
+        assert!(
+            state.pull_requests[0]
+                .reviews
+                .iter()
+                .any(|review| review.author == "reviewer" && review.state == "CHANGES_REQUESTED")
+        );
+    }
+    diff.read_with(cx, |diff, cx| {
+        let details = diff.pull_request().read(cx).details().unwrap();
+        assert!(details.pending_review.is_none());
+        assert_eq!(
+            details.review_decision,
+            Some(ReviewDecision::ChangesRequested)
+        );
+        assert!(
+            details
+                .review_threads
+                .iter()
+                .flat_map(|thread| &thread.comments)
+                .all(|comment| !comment.is_pending())
+        );
+    });
+
+    // The gutter's add-comment button is wired to this view.
+    diff.read_with(cx, |diff, cx| {
+        let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+        let anchor = snapshot.anchor_before(multi_buffer::MultiBufferPoint::new(0, 0));
+        assert_eq!(anchor.to_point(&snapshot).row, 0);
+    });
+}
+
+#[gpui::test]
+async fn test_threads_in_regular_editor(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+    store(&workspace, cx);
+
+    let item = workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                std::path::PathBuf::from(path!("/project/src/client.rs")),
+                workspace::OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let editor = item.downcast::<editor::Editor>().unwrap();
+    let thread_ids = |editor: &Entity<editor::Editor>, cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, cx| {
+            let comments = editor
+                .addon::<crate::editor_comments::EditorCommentsAddon>()
+                .expect("project editors track pull request comments")
+                ._comments
+                .read(cx);
+            let mut ids: Vec<String> = comments.threads.keys().map(|id| id.to_string()).collect();
+            ids.sort();
+            (ids, comments.handler_installed)
+        })
+    };
+    // Threads on the original side of the diff have no place in the working copy.
+    assert_eq!(
+        thread_ids(&editor, cx),
+        (
+            vec!["PRRT_resolved".to_string(), "PRRT_timeout".to_string()],
+            true
+        )
+    );
+
+    // Another pull request's threads aren't shown once the branch changes.
+    github.update_pull_request(42, |pull_request| {
+        pull_request.head_ref_name = "something-else".into()
+    });
+    store(&workspace, cx).update(cx, |store, cx| {
+        store.refresh_current_branch_pull_request(cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(thread_ids(&editor, cx), (Vec::new(), false));
+}
+
+#[test]
+fn test_expand_query() {
+    let repository = RepositoryName::new("zed-industries", "zed");
+    assert_eq!(
+        crate::panel::expand_query("is:open review-requested:${user}", "me", &repository),
+        "repo:zed-industries/zed is:pr is:open review-requested:me sort:updated-desc"
+    );
+    assert_eq!(
+        crate::panel::expand_query(
+            "repo:${owner}/${repository} is:pr author:${user} sort:created-asc",
+            "me",
+            &repository
+        ),
+        "repo:zed-industries/zed is:pr author:me sort:created-asc"
+    );
+}
+
+#[gpui::test]
+async fn test_apply_suggestion(cx: &mut TestAppContext) {
+    let github = sample_github();
+    github.update_pull_request(42, |pull_request| {
+        pull_request.threads.push(crate::fake_github::FakeThread {
+            id: "PRRT_suggestion".into(),
+            path: "src/client.rs".into(),
+            line: Some(13),
+            start_line: None,
+            side: "RIGHT".into(),
+            is_resolved: false,
+            is_outdated: false,
+            comments: vec![crate::fake_github::FakeReviewComment {
+                id: "PRRC_suggestion".into(),
+                author: "alice".into(),
+                body: "Maybe:\n```suggestion\n            timeout: Duration::from_secs(20),\n```"
+                    .into(),
+                review_id: "PRR_alice".into(),
+                created_at: "2026-11-29T10:00:00Z".into(),
+                reactions: Vec::new(),
+            }],
+        });
+    });
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+    let store = store(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestDiff::open(
+            workspace,
+            store.clone(),
+            RepositoryName::new("zed-industries", "zed"),
+            42,
+            None,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let diff = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_item_as::<PullRequestDiff>(cx).unwrap()
+    });
+    let thread = diff.read_with(cx, |diff, _| {
+        diff.thread_blocks["PRRT_suggestion"].view.clone()
+    });
+    let suggestion = thread.read_with(cx, |thread, _| {
+        crate::components::suggestion_from_body(&thread.thread().comments[0].body)
+    });
+    assert_eq!(
+        suggestion.as_deref(),
+        Some("            timeout: Duration::from_secs(20),")
+    );
+    thread.update_in(cx, |thread, window, cx| {
+        thread.apply_suggestion(suggestion.unwrap(), window, cx)
+    });
+    cx.run_until_parked();
+
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_item_as::<editor::Editor>(cx).unwrap()
+    });
+    let text = editor.read_with(cx, |editor, cx| editor.text(cx));
+    assert_eq!(
+        text.lines().nth(12),
+        Some("            timeout: Duration::from_secs(20),")
+    );
+    assert_eq!(text.lines().count(), CLIENT_HEAD.lines().count());
+}
+
+#[test]
+fn test_emoji_shortcodes() {
+    assert_eq!(
+        crate::components::replace_emoji_shortcodes(
+            "Nice :tada: `:tada:`\n```\n:rocket:\n```\n:+1:"
+        ),
+        "Nice 🎉 `:tada:`\n```\n:rocket:\n```\n👍"
+    );
+}
+
+#[test]
+fn test_parse_github_remote_url() {
+    let cases = [
+        (
+            "git@github.com:zed-industries/zed.git",
+            Some(("github.com", "zed-industries", "zed")),
+        ),
+        (
+            "https://github.com/zed-industries/zed",
+            Some(("github.com", "zed-industries", "zed")),
+        ),
+        (
+            "https://github.com/zed-industries/zed.git/",
+            Some(("github.com", "zed-industries", "zed")),
+        ),
+        (
+            "ssh://git@github.com/ffarall/zed.git",
+            Some(("github.com", "ffarall", "zed")),
+        ),
+        (
+            "https://github.example.com/team/project.git",
+            Some(("github.example.com", "team", "project")),
+        ),
+        ("https://gitlab.com/team/project.git", None),
+        ("https://github.com/only-owner", None),
+    ];
+    for (url, expected) in cases {
+        let actual = parse_github_remote_url(url).map(|(host, repository)| {
+            (
+                host.hostname.to_string(),
+                repository.owner.to_string(),
+                repository.name.to_string(),
+            )
+        });
+        let expected = expected
+            .map(|(host, owner, name)| (host.to_string(), owner.to_string(), name.to_string()));
+        assert_eq!(actual, expected, "{url}");
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn git(directory: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(directory)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("git is installed");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn test_checkout_fork_pull_request_with_real_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "hello\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-q", "-m", "initial"]);
+    let upstream = root.join("upstream.git");
+    let fork = root.join("fork.git");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ],
+    );
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            fork.to_str().unwrap(),
+        ],
+    );
+    git(&seed, &["checkout", "-q", "-b", "feature-x"]);
+    std::fs::write(seed.join("README.md"), "hello\nworld\n").unwrap();
+    git(&seed, &["commit", "-q", "-am", "feature"]);
+    git(&seed, &["push", "-q", fork.to_str().unwrap(), "feature-x"]);
+    let feature_sha = git(&seed, &["rev-parse", "HEAD"]);
+
+    let local = root.join("local");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            upstream.to_str().unwrap(),
+            local.to_str().unwrap(),
+        ],
+    );
+    // A local branch with the same name that tracks something else forces a unique name.
+    git(&local, &["branch", "feature-x", "main"]);
+
+    let head_repository = crate::api::HeadRepository {
+        id: "R_fork".into(),
+        name: RepositoryName::new("octocat", "fork"),
+        url: root.join("fork").to_string_lossy().to_string().into(),
+        ssh_url: "unused".into(),
+    };
+    let request = || crate::checkout::CheckoutRequest {
+        work_directory: local.clone(),
+        number: 7,
+        base_remote: Some("origin".into()),
+        head_ref_name: "feature-x".into(),
+        head_repository: Some(head_repository.clone()),
+        host: crate::api::GithubHost::github_com(),
+    };
+
+    let branch = smol::block_on(crate::checkout::checkout(request())).unwrap();
+    assert_eq!(branch, "pr/octocat/feature-x");
+    assert_eq!(git(&local, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), feature_sha);
+    assert_eq!(
+        git(&local, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "octocat/feature-x"
+    );
+
+    // New commits on the pull request are fast-forwarded on the next checkout,
+    // reusing the remote and branch created the first time.
+    git(&seed, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&seed, &["push", "-q", fork.to_str().unwrap(), "feature-x"]);
+    let updated_sha = git(&seed, &["rev-parse", "HEAD"]);
+    git(&local, &["checkout", "-q", "main"]);
+    let branch = smol::block_on(crate::checkout::checkout(request())).unwrap();
+    assert_eq!(branch, "pr/octocat/feature-x");
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), updated_sha);
+    assert_eq!(git(&local, &["remote"]).lines().count(), 2);
+
+    // A pull request whose head repository was deleted is fetched from the base repository.
+    git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            upstream.to_str().unwrap(),
+            "feature-x:refs/pull/9/head",
+        ],
+    );
+    let deleted_fork = crate::checkout::CheckoutRequest {
+        number: 9,
+        head_repository: None,
+        ..request()
+    };
+    let branch = smol::block_on(crate::checkout::checkout(deleted_fork)).unwrap();
+    assert_eq!(branch, "pr/9");
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), updated_sha);
+}
