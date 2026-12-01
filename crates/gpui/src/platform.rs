@@ -572,6 +572,12 @@ pub trait Platform: 'static {
         _ = (identifier, name);
     }
 
+    /// Replaces the application icon shown by the operating system with the
+    /// given PNG image for as long as the process runs.
+    fn set_app_icon(&self, png_bytes: &[u8]) {
+        _ = png_bytes;
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an

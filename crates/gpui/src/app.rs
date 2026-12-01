@@ -2208,6 +2208,14 @@ impl App {
         self.platform.set_app_identity(identifier, name);
     }
 
+    /// Replaces the application icon shown by the operating system, such as
+    /// in the macOS Dock, with the given PNG image for as long as the process
+    /// runs. This is useful when running outside of an app bundle, where the
+    /// operating system has no icon to show. Currently only supported on macOS.
+    pub fn set_app_icon(&self, png_bytes: &[u8]) {
+        self.platform.set_app_icon(png_bytes);
+    }
+
     /// Posts a notification to the operating system's notification center.
     ///
     /// Posting a notification whose [`SystemNotification::tag`] matches an
