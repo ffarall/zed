@@ -201,6 +201,9 @@ pub struct SettingsContent {
     pub git_panel: Option<GitPanelSettingsContent>,
     pub git_graph: Option<GitGraphSettingsContent>,
 
+    /// Settings related to the GitHub pull requests panel and reviews.
+    pub pull_requests: Option<PullRequestsSettingsContent>,
+
     pub tabs: Option<ItemSettingsContent>,
     pub tab_bar: Option<TabBarSettingsContent>,
     pub tab_switcher: Option<TabSwitcherSettingsContent>,
@@ -406,7 +409,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        call_hierarchy, command_palette, file_finder, git_panel, git_graph, pull_requests, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
@@ -720,6 +723,39 @@ pub enum DockPosition {
     Left,
     Bottom,
     Right,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct PullRequestsSettingsContent {
+    /// Whether to show the pull requests panel button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the pull requests panel.
+    ///
+    /// Default: left
+    pub dock: Option<DockPosition>,
+    /// Default width of the pull requests panel in pixels.
+    ///
+    /// Default: 320
+    pub default_width: Option<PixelSetting>,
+    /// Whether to show the review threads of the checked out pull request in editors.
+    ///
+    /// Default: true
+    pub show_comments_in_editors: Option<bool>,
+    /// The categories listed in the pull requests panel. Queries use GitHub's
+    /// search syntax and are limited to the selected repository. `${user}` is
+    /// replaced with your GitHub username.
+    pub queries: Option<Vec<PullRequestQueryContent>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, Debug)]
+pub struct PullRequestQueryContent {
+    /// The name of the category.
+    pub label: String,
+    /// The GitHub search query, for example `is:open review-requested:${user}`.
+    pub query: String,
 }
 
 /// Configuration of voice calls in Zed.
