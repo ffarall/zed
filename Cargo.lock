@@ -7260,6 +7260,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "github_pull_requests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "buffer_diff",
+ "collections",
+ "credentials_provider",
+ "editor",
+ "fs",
+ "futures 0.3.34",
+ "git",
+ "gpui",
+ "http_client",
+ "language",
+ "log",
+ "markdown",
+ "menu",
+ "multi_buffer",
+ "parking_lot",
+ "pretty_assertions",
+ "project",
+ "reqwest_client",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "time",
+ "time_format",
+ "ui",
+ "url",
+ "util",
+ "workspace",
+ "zed_credentials_provider",
+]
+
+[[package]]
 name = "github_releases"
 version = "0.1.0"
 dependencies = [
