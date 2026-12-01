@@ -25,7 +25,7 @@ use gpui_apple::{
 use gpui_util::{ResultExt, new_std_command};
 use itertools::Itertools;
 use objc2::{
-    Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
+    AllocAnyThread, Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Ivar, Sel},
     sel,
@@ -34,13 +34,13 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
     NSApplicationOcclusionState, NSControlStateValueOn, NSCursor, NSDocumentController,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel,
-    NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace, NSWorkspaceDidWakeNotification,
-    NSWorkspaceWillSleepNotification,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSScroller, NSScrollerStyle, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
-    NSUTF8StringEncoding,
+    NSActivityOptions, NSArray, NSBundle, NSData, NSError, NSInteger, NSProcessInfo, NSString,
+    NSURL, NSUTF8StringEncoding,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -1202,6 +1202,16 @@ impl Platform for MacPlatform {
             let delegate: *mut AnyObject = msg_send![app, delegate];
             state.dock_menu = Some(self.create_dock_menu(menu, delegate, actions, keymap));
         }
+    }
+
+    fn set_app_icon(&self, png_bytes: &[u8]) {
+        let data = NSData::with_bytes(png_bytes);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+            log::error!("failed to decode the application icon image");
+            return;
+        };
+        let app = NSApplication::sharedApplication(self.1);
+        unsafe { app.setApplicationIconImage(Some(&image)) };
     }
 
     fn add_recent_document(&self, path: &Path) {
