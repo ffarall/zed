@@ -1045,7 +1045,11 @@ impl Editor {
                     .border_color(icon_color.opacity(0.5))
             })
             .child(Icon::new(IconName::Plus).size(IconSize::Small))
-            .tooltip(Tooltip::text("Add Review (drag to select multiple lines)"))
+            .tooltip(Tooltip::text(if self.diff_review_handler.is_some() {
+                "Add Comment (drag to select multiple lines)"
+            } else {
+                "Add Review (drag to select multiple lines)"
+            }))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |editor, _event: &gpui::MouseDownEvent, window, cx| {
@@ -1096,7 +1100,21 @@ impl Editor {
         if let Some(drag_state) = self.diff_review_drag_state.take() {
             let snapshot = self.snapshot(window, cx);
             let range = drag_state.row_range(&snapshot.display_snapshot);
-            self.show_diff_review_overlay(*range.start()..*range.end(), window, cx);
+            if let Some(handler) = self.diff_review_handler.clone() {
+                let display_snapshot = &snapshot.display_snapshot;
+                let start = display_snapshot
+                    .display_point_to_point(range.start().as_display_point(), Bias::Left);
+                let end = display_snapshot
+                    .display_point_to_point(range.end().as_display_point(), Bias::Left);
+                let buffer_snapshot = snapshot.buffer_snapshot();
+                let end = Point::new(end.row, buffer_snapshot.line_len(MultiBufferRow(end.row)));
+                let anchor_range =
+                    buffer_snapshot.anchor_after(start)..buffer_snapshot.anchor_before(end);
+                // Defer so the handler can update this editor.
+                window.defer(cx, move |window, cx| handler(anchor_range, window, cx));
+            } else {
+                self.show_diff_review_overlay(*range.start()..*range.end(), window, cx);
+            }
         }
         cx.notify();
     }

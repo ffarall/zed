@@ -640,6 +640,9 @@ type BackgroundHighlight = (
 );
 type GutterHighlight = (fn(&App) -> Hsla, Vec<Range<Anchor>>);
 
+/// Handles a request to comment on a range of lines made from the gutter.
+pub type DiffReviewHandler = Rc<dyn Fn(Range<Anchor>, &mut Window, &mut App)>;
+
 #[derive(Default)]
 struct ScrollbarMarkerState {
     scrollbar_size: Size<Pixels>,
@@ -1042,6 +1045,7 @@ pub struct Editor {
     show_bookmarks: Option<bool>,
     show_breakpoints: Option<bool>,
     show_diff_review_button: bool,
+    diff_review_handler: Option<DiffReviewHandler>,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
     highlight_order: usize,
@@ -2429,6 +2433,7 @@ impl Editor {
             show_bookmarks: None,
             show_breakpoints: None,
             show_diff_review_button: false,
+            diff_review_handler: None,
             show_wrap_guides: None,
             show_indent_guides,
             highlight_order: 0,
