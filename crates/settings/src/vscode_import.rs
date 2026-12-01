@@ -204,6 +204,7 @@ impl VsCodeSettings {
             git: self.git_settings_content(),
             git_panel: self.git_panel_settings_content(),
             git_graph: None,
+            pull_requests: self.pull_requests_settings_content(),
             global_lsp_settings: skip_default(GlobalLspSettingsContent {
                 semantic_token_rules: self.semantic_token_rules(),
                 ..GlobalLspSettingsContent::default()
@@ -528,6 +529,28 @@ impl VsCodeSettings {
         skip_default(GitPanelSettingsContent {
             button: self.read_bool("git.enabled"),
             fallback_branch_name: self.read_string("git.defaultBranchName"),
+            ..Default::default()
+        })
+    }
+
+    fn pull_requests_settings_content(&self) -> Option<PullRequestsSettingsContent> {
+        let queries = self
+            .read_value("githubPullRequests.queries")
+            .and_then(Value::as_array)
+            .map(|queries| {
+                queries
+                    .iter()
+                    .filter_map(|query| {
+                        Some(PullRequestQueryContent {
+                            label: query.get("label")?.as_str()?.to_string(),
+                            query: query.get("query")?.as_str()?.to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|queries| !queries.is_empty());
+        skip_default(PullRequestsSettingsContent {
+            queries,
             ..Default::default()
         })
     }

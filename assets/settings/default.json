@@ -1089,6 +1089,27 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  // Settings for the GitHub pull requests panel.
+  "pull_requests": {
+    // Whether to show the pull requests panel button in the status bar.
+    "button": true,
+    // Where to dock the pull requests panel. Can be 'left' or 'right'.
+    "dock": "left",
+    // Default width of the pull requests panel.
+    "default_width": 320,
+    // Whether to show the review threads of the checked out pull request in editors.
+    "show_comments_in_editors": true,
+    // The categories listed in the pull requests panel, in addition to the
+    // local pull request branches. Queries use GitHub's search syntax and are
+    // limited to the selected repository. `${user}` is replaced with your
+    // GitHub username.
+    "queries": [
+      { "label": "Waiting For My Review", "query": "is:open review-requested:${user}" },
+      { "label": "Assigned To Me", "query": "is:open assignee:${user}" },
+      { "label": "Created By Me", "query": "is:open author:${user}" },
+      { "label": "All Open", "query": "is:open" }
+    ]
+  },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
