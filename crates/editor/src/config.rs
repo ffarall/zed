@@ -216,6 +216,22 @@ impl Editor {
         cx.notify();
     }
 
+    /// Routes the gutter's add-comment button to `handler` instead of the
+    /// built-in review overlay, showing the button regardless of feature flags.
+    pub fn set_diff_review_handler(
+        &mut self,
+        handler: Option<DiffReviewHandler>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_diff_review_button = handler.is_some();
+        self.diff_review_handler = handler;
+        cx.notify();
+    }
+
+    pub(crate) fn has_diff_review_handler(&self) -> bool {
+        self.diff_review_handler.is_some()
+    }
+
     fn set_show_scrollbars(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_scrollbars = ScrollbarAxes {
             horizontal: show,
