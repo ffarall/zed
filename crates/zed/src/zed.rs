@@ -1543,19 +1543,18 @@ fn initialize_pane(
     });
 }
 
+pub fn app_icon_png(release_channel: ReleaseChannel) -> &'static [u8] {
+    match release_channel {
+        ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
+        ReleaseChannel::Nightly => include_bytes!("../resources/app-icon-nightly.png").as_slice(),
+        ReleaseChannel::Preview => include_bytes!("../resources/app-icon-preview.png").as_slice(),
+        ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
+    }
+}
+
 fn open_about_window(cx: &mut App) {
     fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
-        let bytes = match release_channel {
-            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
-            ReleaseChannel::Nightly => {
-                include_bytes!("../resources/app-icon-nightly.png").as_slice()
-            }
-            ReleaseChannel::Preview => {
-                include_bytes!("../resources/app-icon-preview.png").as_slice()
-            }
-            ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
-        };
-
+        let bytes = app_icon_png(release_channel);
         Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
     }
 

@@ -503,6 +503,12 @@ fn main() {
         release_channel::init(app_version, cx);
         let release_channel = ReleaseChannel::global(cx);
         cx.set_app_identity(release_channel.app_id(), release_channel.display_name());
+        // Bundled apps get their icon from the bundle, but a bare binary (e.g. `cargo run`)
+        // would otherwise show a generic executable icon in the Dock.
+        #[cfg(target_os = "macos")]
+        if !is_running_in_app_bundle() {
+            cx.set_app_icon(zed::app_icon_png(release_channel));
+        }
         gpui_tokio::init(cx);
         if let Some(app_commit_sha) = app_commit_sha {
             AppCommitSha::set_global(app_commit_sha, cx);
@@ -2298,6 +2304,17 @@ fn parse_url_arg(arg: &str, cx: &App) -> String {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_running_in_app_bundle() -> bool {
+    env::current_exe().is_ok_and(|executable| {
+        executable.ancestors().any(|directory| {
+            directory
+                .extension()
+                .is_some_and(|extension| extension == "app")
+        })
+    })
 }
 
 fn load_embedded_fonts(cx: &App) {
