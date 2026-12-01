@@ -34,6 +34,11 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
+//!   VISUAL_TEST_ONLY - `pull_requests` renders the GitHub pull request UI against a fake
+//!     GitHub, and `pull_requests_live` against the real GitHub API (read-only, using
+//!     `GITHUB_TOKEN` or the GitHub CLI's token). Only screenshots are saved; no baselines
+//!     are compared because the UI shows relative timestamps.
+//!   VISUAL_TEST_PULL_REQUEST - The `zed-industries/zed` pull request shown by `pull_requests_live`
 
 // Stub main for non-macOS platforms
 #[cfg(not(target_os = "macos"))]
@@ -392,6 +397,17 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     let mut passed = 0;
     let mut failed = 0;
     let mut updated = 0;
+
+    match std::env::var("VISUAL_TEST_ONLY").as_deref() {
+        Ok("pull_requests") => {
+            return run_pull_requests_visual_tests(app_state.clone(), &mut cx, update_baseline)
+                .map(|_| ());
+        }
+        Ok("pull_requests_live") => {
+            return run_live_pull_requests_visual_tests(app_state.clone(), &mut cx);
+        }
+        _ => {}
+    }
 
     // Run Test 1: Project Panel (with project panel visible)
     println!("\n--- Test 1: project_panel ---");
@@ -3598,4 +3614,410 @@ fn run_sidebar_duplicate_project_names_visual_tests(
     } else {
         Ok(TestResult::Passed)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_pull_requests_visual_tests(
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    use github_pull_requests::{
+        api::RepositoryName, diff_view::PullRequestDiff, fake_github,
+        overview::PullRequestOverview, panel::PullRequestsPanel, store::PullRequestStore,
+    };
+
+    let temp_dir = tempfile::tempdir()?;
+    let temp_path = temp_dir.keep();
+    let project_path = temp_path.canonicalize()?.join("zed");
+    std::fs::create_dir_all(project_path.join("src"))?;
+    std::fs::write(project_path.join("src/client.rs"), fake_github::CLIENT_HEAD)?;
+    std::fs::write(project_path.join("src/retry.rs"), fake_github::RETRY_HEAD)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@test.com"],
+        &["config", "user.name", "Test User"],
+        &["add", "."],
+        &["commit", "-q", "-m", "Add retry logic"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:zed-industries/zed.git",
+        ],
+        &["checkout", "-q", "-b", "retry-logic"],
+    ] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project_path)
+            .output()?;
+    }
+
+    let github = fake_github::sample_github();
+    cx.update(|cx| {
+        let credentials =
+            Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default());
+        credentials.state.lock().keys.insert(
+            "https://github.com/zed-github-pull-requests".into(),
+            b"visual-test-token".to_vec(),
+        );
+        github_pull_requests::init_with(github.http_client(), credentials, cx);
+    });
+
+    let project = cx.update(|cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let add_worktree_task = project.update(cx, |project, cx| {
+        project.find_or_create_worktree(&project_path, true, cx)
+    });
+    cx.background_executor.allow_parking();
+    cx.foreground_executor
+        .block_test(add_worktree_task)
+        .log_err();
+    cx.background_executor.forbid_parking();
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(1440.0), px(900.0)),
+    };
+    let workspace_window: WindowHandle<Workspace> = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                    })
+                },
+            )
+        })
+        .context("Failed to open pull requests test window")?;
+    cx.run_until_parked();
+
+    let (weak_workspace, async_window_cx) = workspace_window
+        .update(cx, |workspace, window, cx| {
+            (workspace.weak_handle(), window.to_async(cx))
+        })?;
+    cx.background_executor.allow_parking();
+    let panel = cx
+        .foreground_executor
+        .block_test(PullRequestsPanel::load(weak_workspace, async_window_cx))?;
+    cx.background_executor.forbid_parking();
+    workspace_window.update(cx, |workspace, window, cx| {
+        workspace.add_panel(panel, window, cx);
+        workspace.open_panel::<PullRequestsPanel>(window, cx);
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let mut results = vec![run_visual_test(
+        "pull_requests_panel",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    )];
+
+    let repository = RepositoryName::new("zed-industries", "zed");
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestOverview::open(workspace, store, repository.clone(), 42, window, cx);
+        }
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_overview",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestDiff::open(workspace, store, repository.clone(), 42, None, window, cx);
+        }
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_diff",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(diff) = workspace.active_item_as::<PullRequestDiff>(cx) {
+            diff.update(cx, |diff, cx| {
+                diff.start_draft_at_line(
+                    "src/client.rs",
+                    github_pull_requests::api::DiffSide::Right,
+                    7,
+                    window,
+                    cx,
+                )
+            });
+        }
+    })?;
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_draft_comment",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    let open_file_task = workspace_window.update(cx, |workspace, window, cx| {
+        workspace.open_abs_path(
+            project_path.join("src/client.rs"),
+            workspace::OpenOptions::default(),
+            window,
+            cx,
+        )
+    })?;
+    cx.background_executor.allow_parking();
+    cx.foreground_executor.block_test(open_file_task).log_err();
+    cx.background_executor.forbid_parking();
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_editor_comments",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    let mut updated = None;
+    for result in results {
+        if let TestResult::BaselineUpdated(path) = result? {
+            updated = Some(path);
+        }
+    }
+    Ok(updated.map_or(TestResult::Passed, TestResult::BaselineUpdated))
+}
+
+/// Renders the pull request UI against the real GitHub API for `zed-industries/zed`.
+/// Only reads data. Uses the token from `GITHUB_TOKEN` or the GitHub CLI.
+#[cfg(target_os = "macos")]
+fn run_live_pull_requests_visual_tests(
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    use github_pull_requests::{
+        api::RepositoryName, diff_view::PullRequestDiff, overview::PullRequestOverview,
+        panel::PullRequestsPanel, store::PullRequestStore,
+    };
+
+    let token = match std::env::var("GITHUB_TOKEN") {
+        Ok(token) => token,
+        Err(_) => {
+            let output = std::process::Command::new("gh")
+                .args(["auth", "token"])
+                .output()
+                .context("set GITHUB_TOKEN or install the GitHub CLI")?;
+            String::from_utf8(output.stdout)?.trim().to_string()
+        }
+    };
+    let number: u64 = std::env::var("VISUAL_TEST_PULL_REQUEST")
+        .ok()
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(66953);
+
+    let temp_dir = tempfile::tempdir()?;
+    let project_path = temp_dir.keep().canonicalize()?.join("zed");
+    std::fs::create_dir_all(&project_path)?;
+    std::fs::write(project_path.join("README.md"), "# Zed\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@test.com"],
+        &["config", "user.name", "Test User"],
+        &["add", "."],
+        &["commit", "-q", "-m", "Initial commit"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/ffarall/zed.git",
+        ],
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/zed-industries/zed.git",
+        ],
+    ] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project_path)
+            .output()?;
+    }
+
+    cx.update(|cx| {
+        let credentials =
+            Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default());
+        credentials.state.lock().keys.insert(
+            "https://github.com/zed-github-pull-requests".into(),
+            token.into_bytes(),
+        );
+        github_pull_requests::init_with(
+            Arc::new(reqwest_client::ReqwestClient::new()),
+            credentials,
+            cx,
+        );
+    });
+
+    let wait = |cx: &mut VisualTestAppContext, iterations: usize| {
+        cx.background_executor.allow_parking();
+        for _ in 0..iterations {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(250));
+            cx.advance_clock(Duration::from_millis(250));
+        }
+        cx.run_until_parked();
+        cx.background_executor.forbid_parking();
+    };
+
+    let project = cx.update(|cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let add_worktree_task = project.update(cx, |project, cx| {
+        project.find_or_create_worktree(&project_path, true, cx)
+    });
+    cx.background_executor.allow_parking();
+    cx.foreground_executor
+        .block_test(add_worktree_task)
+        .log_err();
+    cx.background_executor.forbid_parking();
+    wait(cx, 8);
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(1440.0), px(900.0)),
+    };
+    let workspace_window: WindowHandle<Workspace> = cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            |window, cx| {
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+            },
+        )
+    })?;
+    let (weak_workspace, async_window_cx) = workspace_window
+        .update(cx, |workspace, window, cx| {
+            (workspace.weak_handle(), window.to_async(cx))
+        })?;
+    cx.background_executor.allow_parking();
+    let panel = cx
+        .foreground_executor
+        .block_test(PullRequestsPanel::load(weak_workspace, async_window_cx))?;
+    cx.background_executor.forbid_parking();
+    workspace_window.update(cx, |workspace, window, cx| {
+        workspace.add_panel(panel, window, cx);
+        workspace.open_panel::<PullRequestsPanel>(window, cx);
+    })?;
+    wait(cx, 40);
+    run_visual_test(
+        "live_pull_requests_panel",
+        workspace_window.into(),
+        cx,
+        false,
+    )
+    .ok();
+
+    let repository = RepositoryName::new("zed-industries", "zed");
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestOverview::open(workspace, store, repository.clone(), number, window, cx);
+        }
+    })?;
+    wait(cx, 40);
+    run_visual_test(
+        "live_pull_request_overview",
+        workspace_window.into(),
+        cx,
+        false,
+    )
+    .ok();
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestDiff::open(
+                workspace,
+                store,
+                repository.clone(),
+                number,
+                None,
+                window,
+                cx,
+            );
+        }
+    })?;
+    wait(cx, 60);
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(diff) = workspace.active_item_as::<PullRequestDiff>(cx) {
+            window.focus(
+                &gpui::Focusable::focus_handle(diff.read(cx).editor(), cx),
+                cx,
+            );
+            println!(
+                "  Inline review threads: {}",
+                diff.read(cx).displayed_thread_count()
+            );
+            window.dispatch_action(
+                Box::new(github_pull_requests::diff_view::GoToNextThread),
+                cx,
+            );
+        }
+    })?;
+    wait(cx, 4);
+    run_visual_test("live_pull_request_diff", workspace_window.into(), cx, false).ok();
+    Ok(())
 }

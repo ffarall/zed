@@ -22799,6 +22799,7 @@ dependencies = [
  "copilot_chat",
  "copilot_ui",
  "crashes",
+ "credentials_provider",
  "dap_adapters",
  "db",
  "debug_adapter_extension",
