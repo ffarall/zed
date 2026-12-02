@@ -2727,6 +2727,9 @@ impl EditorElement {
         if editor.is_buffer_folded(buffer_id, cx) {
             return None;
         }
+        if row_info.is_some_and(|row_info| !editor.can_review_row(row_info, cx)) {
+            return None;
+        }
 
         let buffer_row = row_info.and_then(|info| info.buffer_row);
         Some((display_row, buffer_row))

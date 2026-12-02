@@ -1,19 +1,19 @@
 use std::{path::Path, sync::Arc};
 
 use credentials_provider::test_support::FakeCredentialsProvider;
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, BorrowAppContext as _, Entity, TestAppContext, VisualTestContext};
 use multi_buffer::{MultiBufferRow, ToPoint as _};
 use pretty_assertions::assert_eq;
 use project::{FakeFs, Project};
 use serde_json::json;
-use settings::SettingsStore;
+use settings::{DiffViewStyle, SettingsStore};
 use util::path;
 use workspace::{MultiWorkspace, Workspace};
 
 use crate::{
     api::{DiffSide, PullRequestState, RepositoryName, ReviewDecision, ReviewEvent, ViewedState},
-    diff_view::PullRequestDiff,
-    fake_github::{CLIENT_HEAD, FakeGithub, RETRY_HEAD, sample_github},
+    diff_view::{EditorSide, PullRequestDiff, commentable_rows_for},
+    fake_github::{CLIENT_BASE, CLIENT_HEAD, FakeGithub, RETRY_HEAD, sample_github},
     overview::PullRequestOverview,
     panel::PullRequestsPanel,
     store::{PullRequestStore, parse_github_remote_url},
@@ -54,6 +54,35 @@ async fn open_workspace<'a>(
     let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
     cx.run_until_parked();
     (workspace, cx)
+}
+
+fn set_diff_view_style(style: DiffViewStyle, cx: &mut gpui::App) {
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.editor.diff_view_style = Some(style);
+        });
+    });
+}
+
+fn open_diff(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<PullRequestDiff> {
+    let store = store(workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestDiff::open(
+            workspace,
+            store,
+            RepositoryName::new("zed-industries", "zed"),
+            42,
+            None,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestDiff>(cx)
+            .expect("the diff should be open")
+    })
 }
 
 fn store(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<PullRequestStore> {
@@ -253,26 +282,9 @@ async fn test_overview_comment_and_review(cx: &mut TestAppContext) {
 async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
     let github = sample_github();
     init_test(&github, cx);
+    cx.update(|cx| set_diff_view_style(DiffViewStyle::Unified, cx));
     let (workspace, cx) = open_workspace("main", cx).await;
-    let store = store(&workspace, cx);
-
-    workspace.update_in(cx, |workspace, window, cx| {
-        PullRequestDiff::open(
-            workspace,
-            store.clone(),
-            RepositoryName::new("zed-industries", "zed"),
-            42,
-            None,
-            window,
-            cx,
-        );
-    });
-    cx.run_until_parked();
-    let diff = workspace.read_with(cx, |workspace, cx| {
-        workspace
-            .active_item_as::<PullRequestDiff>(cx)
-            .expect("the diff should be open")
-    });
+    let diff = open_diff(&workspace, cx);
 
     let (client_buffer, file_paths) = diff.read_with(cx, |diff, cx| {
         let paths: Vec<String> = diff
@@ -293,7 +305,14 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
         vec!["src/client.rs", "src/retry.rs", "docs/legacy.md"]
     );
 
-    let text = diff.read_with(cx, |diff, cx| diff.multibuffer.read(cx).snapshot(cx).text());
+    let text = diff.read_with(cx, |diff, cx| {
+        diff.rhs_editor(cx)
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .snapshot(cx)
+            .text()
+    });
     assert!(text.contains("retry: RetryPolicy::default(),"));
     assert!(
         text.contains("timeout: Duration::from_secs(30),"),
@@ -303,13 +322,13 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
     // Each thread is attached below the row it refers to, including the
     // thread on a deleted line.
     diff.read_with(cx, |diff, cx| {
-        let row_map = diff.build_row_map(cx);
+        let row_map = diff.row_map(EditorSide::Rhs, cx);
         let mut threads: Vec<_> = diff.thread_blocks.keys().map(|id| id.to_string()).collect();
         threads.sort();
         assert_eq!(threads, vec!["PRRT_left", "PRRT_resolved", "PRRT_timeout"]);
         let left_row = row_map.left.get(&(client_buffer, 9)).copied();
         assert!(left_row.is_some(), "base line 10 is a deleted row");
-        let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+        let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
         let line_text = |row: u32| {
             snapshot
                 .text_for_range(
@@ -340,8 +359,8 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
     });
     let cursor_row = |cx: &mut VisualTestContext| {
         diff.read_with(cx, |diff, cx| {
-            let snapshot = diff.multibuffer.read(cx).snapshot(cx);
-            diff.editor()
+            let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
+            diff.rhs_editor(cx)
                 .read(cx)
                 .selections
                 .newest_anchor()
@@ -360,19 +379,19 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
     // Start a review with a comment on an added line.
     let start_draft = |side: DiffSide, line: u32, cx: &mut VisualTestContext| {
         diff.update_in(cx, |diff, window, cx| {
-            let row_map = diff.build_row_map(cx);
+            let row_map = diff.row_map(EditorSide::Rhs, cx);
             let lookup = match side {
                 DiffSide::Left => &row_map.left,
                 DiffSide::Right => &row_map.right,
             };
             let row = lookup[&(client_buffer, line - 1)];
-            let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+            let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
             let start = snapshot.anchor_after(multi_buffer::MultiBufferPoint::new(row, 0));
             let end = snapshot.anchor_before(multi_buffer::MultiBufferPoint::new(
                 row,
                 snapshot.line_len(MultiBufferRow(row)),
             ));
-            diff.start_draft(start..end, window, cx);
+            diff.start_draft(EditorSide::Rhs, start..end, window, cx);
             diff.drafts.last().unwrap().view.clone()
         })
     };
@@ -531,10 +550,162 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
 
     // The gutter's add-comment button is wired to this view.
     diff.read_with(cx, |diff, cx| {
-        let snapshot = diff.multibuffer.read(cx).snapshot(cx);
+        let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
         let anchor = snapshot.anchor_before(multi_buffer::MultiBufferPoint::new(0, 0));
         assert_eq!(anchor.to_point(&snapshot).row, 0);
     });
+}
+
+#[gpui::test]
+async fn test_split_diff_view(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    cx.update(|cx| set_diff_view_style(DiffViewStyle::Split, cx));
+    let (workspace, cx) = open_workspace("main", cx).await;
+    let diff = open_diff(&workspace, cx);
+
+    // Like VS Code, whole files are shown: the old version on the left and the new one on
+    // the right.
+    diff.read_with(cx, |diff, cx| {
+        let lhs_editor = diff.lhs_editor(cx).expect("the diff should be split");
+        let lhs_text = lhs_editor.read(cx).buffer().read(cx).snapshot(cx).text();
+        let rhs_text = diff
+            .rhs_editor(cx)
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .snapshot(cx)
+            .text();
+        assert!(lhs_text.contains(CLIENT_BASE.trim_end()), "{lhs_text}");
+        assert!(rhs_text.contains(CLIENT_HEAD.trim_end()), "{rhs_text}");
+        assert!(rhs_text.contains(RETRY_HEAD.trim_end()), "{rhs_text}");
+        assert!(!rhs_text.contains("Duration::from_secs(30)"));
+    });
+
+    // Threads on old lines are shown on the left, below the line they comment on.
+    let assert_thread_sides = |expected_left: EditorSide, cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, cx| {
+            let mut threads: Vec<_> = diff
+                .thread_blocks
+                .iter()
+                .map(|(id, block)| (id.to_string(), block.side))
+                .collect();
+            threads.sort();
+            assert_eq!(
+                threads,
+                vec![
+                    ("PRRT_left".to_string(), expected_left),
+                    ("PRRT_resolved".to_string(), EditorSide::Rhs),
+                    ("PRRT_timeout".to_string(), EditorSide::Rhs),
+                ]
+            );
+            let left = &diff.thread_blocks["PRRT_left"];
+            let line = diff
+                .row_map(left.side, cx)
+                .by_row
+                .get(&left.row)
+                .map(|(_, side, line)| (*side, *line));
+            assert_eq!(line, Some((DiffSide::Left, 9)));
+        });
+    };
+    assert_thread_sides(EditorSide::Lhs, cx);
+
+    // Thread navigation visits the left thread first, since its line is above the others.
+    diff.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
+    diff.read_with(cx, |diff, cx| {
+        let lhs_editor = diff.lhs_editor(cx).unwrap();
+        let lhs_editor = lhs_editor.read(cx);
+        let snapshot = lhs_editor.buffer().read(cx).snapshot(cx);
+        let cursor_row = lhs_editor
+            .selections
+            .newest_anchor()
+            .head()
+            .to_point(&snapshot)
+            .row;
+        assert_eq!(cursor_row, diff.thread_blocks["PRRT_left"].row);
+    });
+
+    // A comment started on a deleted line opens on the left.
+    diff.update_in(cx, |diff, window, cx| {
+        diff.start_draft_at_line("src/client.rs", DiffSide::Left, 15, window, cx)
+    });
+    let draft_editor = |diff: &PullRequestDiff| {
+        assert_eq!(diff.drafts.len(), 1);
+        diff.drafts[0].editor.entity_id()
+    };
+    let draft = diff.read_with(cx, |diff, cx| {
+        assert_eq!(
+            Some(draft_editor(diff)),
+            diff.lhs_editor(cx).map(|e| e.entity_id())
+        );
+        diff.drafts[0].view.clone()
+    });
+    draft.update_in(cx, |draft, window, cx| {
+        draft.editor().update(cx, |editor, cx| {
+            editor.set_text("Why was this removed?", window, cx)
+        });
+    });
+
+    // Switching to the unified view moves threads and drafts into the single editor,
+    // keeping unsent drafts.
+    cx.update(|_, cx| set_diff_view_style(DiffViewStyle::Unified, cx));
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        assert!(diff.lhs_editor(cx).is_none());
+        assert_eq!(draft_editor(diff), diff.rhs_editor(cx).entity_id());
+        assert_eq!(diff.drafts[0].view, draft);
+    });
+    assert_thread_sides(EditorSide::Rhs, cx);
+
+    cx.update(|_, cx| set_diff_view_style(DiffViewStyle::Split, cx));
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        assert_eq!(
+            Some(draft_editor(diff)),
+            diff.lhs_editor(cx).map(|e| e.entity_id())
+        );
+    });
+    assert_thread_sides(EditorSide::Lhs, cx);
+    draft.read_with(cx, |draft, cx| {
+        assert_eq!(draft.editor().read(cx).text(cx), "Why was this removed?");
+    });
+
+    draft.update_in(cx, |draft, window, cx| draft.submit(false, window, cx));
+    cx.run_until_parked();
+    {
+        let state = github.state();
+        let thread = state.pull_requests[0]
+            .threads
+            .iter()
+            .find(|thread| thread.comments[0].body == "Why was this removed?")
+            .expect("the comment was created");
+        assert_eq!((thread.line, thread.side.as_str()), (Some(15), "LEFT"));
+    }
+    diff.read_with(cx, |diff, _| {
+        assert!(diff.drafts.is_empty());
+        assert_eq!(diff.thread_blocks.len(), 4);
+    });
+}
+
+#[gpui::test]
+async fn test_commentable_rows(cx: &mut TestAppContext) {
+    let head: String = (1..=30).map(|line| format!("line {line}\n")).collect();
+    let base = head.replace("line 15\n", "old line 15\n");
+    let buffer = cx.new(|cx| language::Buffer::local(head, cx));
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+    let diff = cx.new(|cx| buffer_diff::BufferDiff::new(&snapshot, None, None, cx));
+    diff.update(cx, |diff, cx| {
+        diff.set_base_text(Some(base.as_str().into()), snapshot.clone(), cx)
+    })
+    .await;
+
+    let [(new_buffer_id, new_rows), (old_buffer_id, old_rows)] =
+        cx.update(|cx| commentable_rows_for(&buffer, &diff, cx));
+    assert_eq!(new_buffer_id, snapshot.remote_id());
+    assert_ne!(old_buffer_id, new_buffer_id);
+    // The changed line plus three lines of context on each side.
+    assert_eq!(new_rows, vec![11..18]);
+    assert_eq!(old_rows, vec![11..18]);
 }
 
 #[gpui::test]

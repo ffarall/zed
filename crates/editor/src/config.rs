@@ -232,6 +232,22 @@ impl Editor {
         self.diff_review_handler.is_some()
     }
 
+    /// Only offers the gutter's add-comment button on rows accepted by `filter`.
+    pub fn set_diff_review_row_filter(
+        &mut self,
+        filter: Option<DiffReviewRowFilter>,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff_review_row_filter = filter;
+        cx.notify();
+    }
+
+    pub(crate) fn can_review_row(&self, row_info: &RowInfo, cx: &App) -> bool {
+        self.diff_review_row_filter
+            .as_ref()
+            .is_none_or(|filter| filter(row_info, cx))
+    }
+
     fn set_show_scrollbars(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_scrollbars = ScrollbarAxes {
             horizontal: show,

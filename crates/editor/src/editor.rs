@@ -643,6 +643,9 @@ type GutterHighlight = (fn(&App) -> Hsla, Vec<Range<Anchor>>);
 /// Handles a request to comment on a range of lines made from the gutter.
 pub type DiffReviewHandler = Rc<dyn Fn(Range<Anchor>, &mut Window, &mut App)>;
 
+/// Decides whether the gutter's add-comment button is offered on a row.
+pub type DiffReviewRowFilter = Rc<dyn Fn(&RowInfo, &App) -> bool>;
+
 #[derive(Default)]
 struct ScrollbarMarkerState {
     scrollbar_size: Size<Pixels>,
@@ -1046,6 +1049,7 @@ pub struct Editor {
     show_breakpoints: Option<bool>,
     show_diff_review_button: bool,
     diff_review_handler: Option<DiffReviewHandler>,
+    diff_review_row_filter: Option<DiffReviewRowFilter>,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
     highlight_order: usize,
@@ -2434,6 +2438,7 @@ impl Editor {
             show_breakpoints: None,
             show_diff_review_button: false,
             diff_review_handler: None,
+            diff_review_row_filter: None,
             show_wrap_guides: None,
             show_indent_guides,
             highlight_order: 0,
