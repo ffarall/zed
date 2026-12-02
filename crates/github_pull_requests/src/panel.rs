@@ -34,7 +34,7 @@ use crate::{
     auth::AuthState,
     components::{avatar, check_icon, format_timestamp, review_decision_icon, state_icon},
     diff_view::PullRequestDiff,
-    file_tree::{FileListEntry, file_list_entries},
+    file_tree::{FileListEntry, file_list_entries, is_in_directory},
     overview::PullRequestOverview,
     pull_request::{PullRequest, PullRequestEvent},
     store::{PullRequestStore, PullRequestStoreEvent},
@@ -717,23 +717,82 @@ impl PullRequestsPanel {
         });
     }
 
-    fn set_file_viewed(
+    fn model(&self, summary: &PullRequestSummary) -> Option<Entity<PullRequest>> {
+        self.models
+            .get(&(summary.repository.clone(), summary.number))
+            .map(|(model, _)| model.clone())
+    }
+
+    fn set_files_viewed(
         &mut self,
         summary: &PullRequestSummary,
-        path: SharedString,
+        paths: Vec<SharedString>,
         viewed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(model) = self
-            .models
-            .get(&(summary.repository.clone(), summary.number))
-            .map(|(model, _)| model.clone())
-        else {
+        let Some(model) = self.model(summary) else {
             return;
         };
-        let task = model.update(cx, |model, cx| model.set_file_viewed(path, viewed, cx));
+        let task = model.update(cx, |model, cx| model.set_files_viewed(paths, viewed, cx));
         task.detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
+    /// Whether all, some or none of the files inside a folder are viewed.
+    fn directory_viewed_state(
+        &self,
+        summary: &PullRequestSummary,
+        directory: &str,
+        cx: &App,
+    ) -> ToggleState {
+        let Some(model) = self.model(summary) else {
+            return ToggleState::Unselected;
+        };
+        let (viewed, total) = model
+            .read(cx)
+            .files()
+            .unwrap_or_default()
+            .iter()
+            .filter(|file| is_in_directory(&file.path, directory))
+            .fold((0, 0), |(viewed, total), file| {
+                let is_viewed = file.viewed_state == ViewedState::Viewed;
+                (viewed + usize::from(is_viewed), total + 1)
+            });
+        if total > 0 && viewed == total {
+            ToggleState::Selected
+        } else if viewed == 0 {
+            ToggleState::Unselected
+        } else {
+            ToggleState::Indeterminate
+        }
+    }
+
+    /// Marks every file inside a folder as viewed or, when they all are, as not viewed.
+    fn toggle_directory_viewed(
+        &mut self,
+        summary: &PullRequestSummary,
+        directory: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewed = self.directory_viewed_state(summary, directory, cx) != ToggleState::Selected;
+        let Some(model) = self.model(summary) else {
+            return;
+        };
+        let paths: Vec<SharedString> = model
+            .read(cx)
+            .files()
+            .unwrap_or_default()
+            .iter()
+            .filter(|file| {
+                is_in_directory(&file.path, directory)
+                    && (file.viewed_state == ViewedState::Viewed) != viewed
+            })
+            .map(|file| file.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            self.set_files_viewed(summary, paths, viewed, window, cx);
+        }
     }
 
     fn checkout(
@@ -1217,13 +1276,16 @@ impl PullRequestsPanel {
                 name,
                 depth,
             } => {
-                let expanded = self
-                    .summary(category, pull_request_index)
-                    .is_some_and(|summary| {
-                        !self
-                            .collapsed_directories
-                            .contains(&((summary.repository.clone(), summary.number), path.clone()))
-                    });
+                let Some(summary) = self.summary(category, pull_request_index).cloned() else {
+                    return div().into_any_element();
+                };
+                let expanded = !self
+                    .collapsed_directories
+                    .contains(&((summary.repository.clone(), summary.number), path.clone()));
+                let viewed_state = self.directory_viewed_state(&summary, &path, cx);
+                let element_id = |kind: &str| {
+                    SharedString::from(format!("{kind}-{category}-{pull_request_index}-{path}"))
+                };
                 let level = 3 + depth;
                 base.indent_level(level)
                     .child(indent_spacer(level))
@@ -1233,22 +1295,46 @@ impl PullRequestsPanel {
                             .min_w_0()
                             .gap_1p5()
                             .child(
-                                Disclosure::new(
-                                    SharedString::from(format!(
-                                        "directory-disclosure-{category}-{pull_request_index}-{path}"
-                                    )),
-                                    expanded,
-                                )
-                                .on_click(cx.listener({
-                                    move |this, _, _, cx| {
-                                        this.toggle_directory(
-                                            category,
-                                            pull_request_index,
-                                            path.clone(),
-                                            cx,
+                                Disclosure::new(element_id("directory-disclosure"), expanded)
+                                    .on_click(cx.listener({
+                                        let path = path.clone();
+                                        move |this, _, _, cx| {
+                                            this.toggle_directory(
+                                                category,
+                                                pull_request_index,
+                                                path.clone(),
+                                                cx,
+                                            )
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .id(element_id("directory-viewed"))
+                                    .tooltip(Tooltip::text(
+                                        if viewed_state == ToggleState::Selected {
+                                            "Mark Folder as Not Viewed"
+                                        } else {
+                                            "Mark Folder as Viewed"
+                                        },
+                                    ))
+                                    .child(
+                                        Checkbox::new(
+                                            element_id("directory-viewed-checkbox"),
+                                            viewed_state,
                                         )
-                                    }
-                                })),
+                                        .on_click(
+                                            cx.listener(
+                                                move |this, _: &ToggleState, window, cx| {
+                                                    this.toggle_directory_viewed(
+                                                        &summary, &path, window, cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                },
+                                            ),
+                                        ),
+                                    ),
                             )
                             .child(
                                 Icon::new(if expanded {
@@ -1324,9 +1410,9 @@ impl PullRequestsPanel {
                                         .on_click(
                                             cx.listener(
                                                 move |this, state: &ToggleState, window, cx| {
-                                                    this.set_file_viewed(
+                                                    this.set_files_viewed(
                                                         &summary,
-                                                        checkbox_path.clone(),
+                                                        vec![checkbox_path.clone()],
                                                         state.selected(),
                                                         window,
                                                         cx,
@@ -1754,8 +1840,20 @@ impl PullRequestsPanel {
 
     fn describe_file_row(&self, entry: &PanelEntry, cx: &App) -> Option<String> {
         match entry {
-            PanelEntry::Directory { name, depth, .. } => {
-                Some(format!("{}{name}/", "  ".repeat(*depth)))
+            PanelEntry::Directory {
+                category,
+                index,
+                path,
+                name,
+                depth,
+            } => {
+                let summary = self.summary(*category, *index)?;
+                let checkbox = match self.directory_viewed_state(summary, path, cx) {
+                    ToggleState::Selected => "[x]",
+                    ToggleState::Indeterminate => "[-]",
+                    ToggleState::Unselected => "[ ]",
+                };
+                Some(format!("{}{checkbox} {name}/", "  ".repeat(*depth)))
             }
             PanelEntry::File {
                 category,
@@ -1802,29 +1900,40 @@ impl PullRequestsPanel {
         self.activate_entry(entry, allow_preview, window, cx);
     }
 
-    /// Clicks the Viewed checkbox of a file row described by [`Self::file_rows`].
+    /// Clicks the Viewed checkbox of a row described by [`Self::file_rows`].
     pub(crate) fn toggle_viewed_row(
         &mut self,
         row: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(PanelEntry::File {
-            category,
-            index,
-            file_index,
-            ..
-        }) = self.file_row(row, cx)
-        else {
-            panic!("no file row {row:?} in {:?}", self.file_rows(cx));
-        };
-        let summary = self.summary(category, index).cloned();
-        let file = summary
-            .as_ref()
-            .and_then(|summary| self.file(summary, file_index, cx));
-        if let (Some(summary), Some(file)) = (summary, file) {
-            let viewed = file.viewed_state != ViewedState::Viewed;
-            self.set_file_viewed(&summary, file.path, viewed, window, cx);
+        match self.file_row(row, cx) {
+            Some(PanelEntry::File {
+                category,
+                index,
+                file_index,
+                ..
+            }) => {
+                let summary = self.summary(category, index).cloned();
+                let file = summary
+                    .as_ref()
+                    .and_then(|summary| self.file(summary, file_index, cx));
+                if let (Some(summary), Some(file)) = (summary, file) {
+                    let viewed = file.viewed_state != ViewedState::Viewed;
+                    self.set_files_viewed(&summary, vec![file.path], viewed, window, cx);
+                }
+            }
+            Some(PanelEntry::Directory {
+                category,
+                index,
+                path,
+                ..
+            }) => {
+                if let Some(summary) = self.summary(category, index).cloned() {
+                    self.toggle_directory_viewed(&summary, &path, window, cx);
+                }
+            }
+            _ => panic!("no file or folder row {row:?} in {:?}", self.file_rows(cx)),
         }
     }
 }

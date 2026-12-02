@@ -803,19 +803,19 @@ async fn test_panel_file_list(cx: &mut TestAppContext) {
     assert_eq!(
         rows(cx),
         vec![
-            "docs/",
+            "[ ] docs/",
             "  [ ] legacy.md",
-            "src/",
+            "[ ] src/",
             "  [ ] client.rs",
             "  [ ] retry.rs"
         ]
     );
     panel.update_in(cx, |panel, window, cx| {
-        panel.click_file_row("src/", true, window, cx)
+        panel.click_file_row("[ ] src/", true, window, cx)
     });
-    assert_eq!(rows(cx), vec!["docs/", "  [ ] legacy.md", "src/"]);
+    assert_eq!(rows(cx), vec!["[ ] docs/", "  [ ] legacy.md", "[ ] src/"]);
     panel.update_in(cx, |panel, window, cx| {
-        panel.click_file_row("src/", true, window, cx)
+        panel.click_file_row("[ ] src/", true, window, cx)
     });
     assert_eq!(rows(cx).len(), 5);
 
@@ -830,12 +830,56 @@ async fn test_panel_file_list(cx: &mut TestAppContext) {
             .contains("src/retry.rs")
     );
     assert_eq!(rows(cx)[4], "  [x] retry.rs");
+    assert_eq!(
+        rows(cx)[2],
+        "[-] src/",
+        "a partly viewed folder is half-checked"
+    );
     panel.update_in(cx, |panel, window, cx| {
         panel.toggle_viewed_row("  [x] retry.rs", window, cx)
     });
     cx.run_until_parked();
     assert!(github.state().pull_requests[0].viewed_files.is_empty());
     assert_eq!(rows(cx)[4], "  [ ] retry.rs");
+
+    // A folder's checkbox marks every file inside it, or unmarks them once they're all viewed.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_viewed_row("  [ ] client.rs", window, cx)
+    });
+    cx.run_until_parked();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_viewed_row("[-] src/", window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rows(cx),
+        vec![
+            "[ ] docs/",
+            "  [ ] legacy.md",
+            "[x] src/",
+            "  [x] client.rs",
+            "  [x] retry.rs"
+        ]
+    );
+    {
+        let state = github.state();
+        let mut viewed: Vec<&str> = state.pull_requests[0]
+            .viewed_files
+            .iter()
+            .map(String::as_str)
+            .collect();
+        viewed.sort_unstable();
+        assert_eq!(viewed, vec!["src/client.rs", "src/retry.rs"]);
+    }
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_viewed_row("[x] src/", window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rows(cx)[2..],
+        ["[ ] src/", "  [ ] client.rs", "  [ ] retry.rs"]
+    );
+    assert!(github.state().pull_requests[0].viewed_files.is_empty());
 
     // Clicking a file opens its changes in a preview tab, and double-clicking keeps it open.
     panel.update_in(cx, |panel, window, cx| {
@@ -864,6 +908,41 @@ async fn test_panel_file_list(cx: &mut TestAppContext) {
             "[ ] src/retry.rs",
             "[ ] docs/legacy.md"
         ]
+    );
+
+    // Files that GitHub fails to update, here because a push removed them from the pull
+    // request, go back to their previous state.
+    cx.update(|_, cx| set_tree_view(true, cx));
+    github.state().pull_requests[0]
+        .files
+        .retain(|file| file.path != "src/retry.rs");
+    let store = store(&workspace, cx);
+    let pull_request = store
+        .update(cx, |store, cx| {
+            store.pull_request(RepositoryName::new("zed-industries", "zed"), 42, cx)
+        })
+        .expect("the pull request should be loaded");
+    let task = pull_request.update(cx, |pull_request, cx| {
+        pull_request.set_files_viewed(
+            vec!["src/client.rs".into(), "src/retry.rs".into()],
+            true,
+            cx,
+        )
+    });
+    assert_eq!(
+        rows(cx)[2],
+        "[x] src/",
+        "the change shows before GitHub responds"
+    );
+    let error = task.await.expect_err("src/retry.rs is no longer changed");
+    assert!(
+        format!("{error:#}").starts_with("failed to mark src/retry.rs as viewed"),
+        "unexpected error: {error:#}"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        rows(cx)[2..],
+        ["[-] src/", "  [x] client.rs", "  [ ] retry.rs"]
     );
 }
 

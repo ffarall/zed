@@ -1456,6 +1456,9 @@ fn apply_mutation(state: &mut FakeGithubState, query: &str, variables: &Value) -
             let id = variables["id"].as_str().unwrap_or_default().to_string();
             let path = variables["path"].as_str().unwrap_or_default().to_string();
             if let Some(pull_request) = state.pull_request_by_id(&id) {
+                if !pull_request.files.iter().any(|file| file.path == path) {
+                    anyhow::bail!("Could not resolve file {path}");
+                }
                 if name == "markFileAsViewed" {
                     pull_request.viewed_files.insert(path);
                 } else {
