@@ -38,6 +38,7 @@ use workspace::{
 };
 
 use crate::{
+    PullRequestsSettings,
     api::{
         ChangedFile, DiffSide, NewReviewThread, ReactionContent, RepositoryName, ReviewEvent,
         ReviewThread, ViewedState,
@@ -46,6 +47,7 @@ use crate::{
         CommentAction, CommentCard, MarkdownCache, new_comment_editor, render_comment_editor,
         suggestion_from_body,
     },
+    file_tree::file_order,
     overview::PullRequestOverview,
     pull_request::{FileContents, PullRequest, PullRequestEvent},
     store::PullRequestStore,
@@ -60,6 +62,10 @@ actions!(
         GoToNextThread,
         /// Moves to the previous review thread in the pull request's changes.
         GoToPreviousThread,
+        /// Moves to the next changed file of the pull request.
+        GoToNextFile,
+        /// Moves to the previous changed file of the pull request.
+        GoToPreviousFile,
     ]
 );
 
@@ -176,6 +182,8 @@ pub struct PullRequestDiff {
     project: Entity<Project>,
     language_registry: Arc<LanguageRegistry>,
     splittable: Entity<SplittableEditor>,
+    /// The only file shown, when the view shows one file rather than all of the changes.
+    single_file: Option<SharedString>,
     configured_lhs_editor: Option<WeakEntity<Editor>>,
     commentable_rows: CommentableRows,
     pub(crate) files: Vec<LoadedFile>,
@@ -223,6 +231,7 @@ impl Addon for ReviewAddon {
 }
 
 impl PullRequestDiff {
+    /// Opens all of a pull request's changes, scrolled to a file when `reveal_path` is set.
     pub fn open(
         workspace: &mut Workspace,
         store: Entity<PullRequestStore>,
@@ -232,39 +241,122 @@ impl PullRequestDiff {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let existing = workspace.items_of_type::<PullRequestDiff>(cx).find(|diff| {
-            let pull_request = diff.read(cx).pull_request.read(cx);
-            pull_request.number() == number && pull_request.repository() == &repository
-        });
-        if let Some(existing) = existing {
+        if let Some(existing) = Self::find_open(workspace, &repository, number, None, cx) {
             workspace.activate_item(&existing, true, true, window, cx);
             if let Some(path) = reveal_path {
                 existing.update(cx, |diff, cx| diff.reveal(path, window, cx));
             }
             return;
         }
+        let Some(diff) = Self::create(
+            workspace,
+            store,
+            repository,
+            number,
+            None,
+            reveal_path,
+            window,
+            cx,
+        ) else {
+            return;
+        };
+        workspace.add_item_to_active_pane(Box::new(diff), None, true, window, cx);
+    }
+
+    /// Opens the changes of one file in their own tab. Like files opened from the project
+    /// panel, the tab is a preview tab, replaced by the next one opened, when `allow_preview`
+    /// is set.
+    pub fn open_file(
+        workspace: &mut Workspace,
+        store: Entity<PullRequestStore>,
+        repository: RepositoryName,
+        number: u64,
+        path: SharedString,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if let Some(existing) = Self::find_open(workspace, &repository, number, Some(&path), cx) {
+            if !allow_preview && let Some(pane) = workspace.pane_for(&existing) {
+                pane.update(cx, |pane, cx| {
+                    pane.unpreview_item_if_preview(existing.entity_id());
+                    cx.notify();
+                });
+            }
+            workspace.activate_item(&existing, true, true, window, cx);
+            return;
+        }
+        let Some(diff) = Self::create(
+            workspace,
+            store,
+            repository,
+            number,
+            Some(path),
+            None,
+            window,
+            cx,
+        ) else {
+            return;
+        };
+        let pane = workspace.active_pane().clone();
+        pane.update(cx, |pane, cx| {
+            let destination_index = if allow_preview {
+                pane.replace_preview_item_id(diff.entity_id(), window, cx)
+            } else {
+                None
+            };
+            pane.add_item(Box::new(diff), true, true, destination_index, window, cx);
+        });
+    }
+
+    fn find_open(
+        workspace: &Workspace,
+        repository: &RepositoryName,
+        number: u64,
+        single_file: Option<&SharedString>,
+        cx: &App,
+    ) -> Option<Entity<Self>> {
+        workspace.items_of_type::<Self>(cx).find(|diff| {
+            let diff = diff.read(cx);
+            let pull_request = diff.pull_request.read(cx);
+            pull_request.number() == number
+                && pull_request.repository() == repository
+                && diff.single_file.as_ref() == single_file
+        })
+    }
+
+    fn create(
+        workspace: &mut Workspace,
+        store: Entity<PullRequestStore>,
+        repository: RepositoryName,
+        number: u64,
+        single_file: Option<SharedString>,
+        reveal_path: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Self>> {
         let pull_request =
             match store.update(cx, |store, cx| store.pull_request(repository, number, cx)) {
                 Ok(pull_request) => pull_request,
                 Err(error) => {
                     workspace.show_error(error, cx);
-                    return;
+                    return None;
                 }
             };
         let workspace_handle = cx.entity();
         let project = workspace.project().clone();
-        let diff = cx.new(|cx| {
+        Some(cx.new(|cx| {
             Self::new(
                 workspace_handle,
                 store,
                 pull_request,
                 project,
+                single_file,
                 reveal_path,
                 window,
                 cx,
             )
-        });
-        workspace.add_item_to_active_pane(Box::new(diff), None, true, window, cx);
+        }))
     }
 
     fn new(
@@ -272,6 +364,7 @@ impl PullRequestDiff {
         store: Entity<PullRequestStore>,
         pull_request: Entity<PullRequest>,
         project: Entity<Project>,
+        single_file: Option<SharedString>,
         reveal_path: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -301,6 +394,7 @@ impl PullRequestDiff {
             editor.set_read_only(true);
             editor.set_show_bookmarks(false, cx);
             editor.set_show_breakpoints(false, cx);
+            editor.set_allow_git_diff_scrollbar_markers(true, cx);
             editor.register_addon(ReviewAddon {
                 diff_view: diff_view.clone(),
             });
@@ -342,6 +436,7 @@ impl PullRequestDiff {
             project,
             language_registry,
             splittable,
+            single_file,
             configured_lhs_editor: None,
             commentable_rows,
             files: Vec::new(),
@@ -362,6 +457,11 @@ impl PullRequestDiff {
 
     pub fn pull_request(&self) -> &Entity<PullRequest> {
         &self.pull_request
+    }
+
+    /// The only file shown, when the view shows one file rather than all of the changes.
+    pub fn single_file(&self) -> Option<&SharedString> {
+        self.single_file.as_ref()
     }
 
     /// The editor showing the new version of the files, or the whole diff when unified.
@@ -390,7 +490,17 @@ impl PullRequestDiff {
         if self.loading || self.loaded_head.as_ref() == Some(&head) {
             return;
         }
-        let Some(files) = pull_request.files().map(|files| files.to_vec()) else {
+        let Some(files) = pull_request.files().map(|files| {
+            files
+                .iter()
+                .filter(|file| {
+                    self.single_file
+                        .as_ref()
+                        .is_none_or(|single_file| &file.path == single_file)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        }) else {
             self.pull_request
                 .update(cx, |pull_request, cx| pull_request.ensure_files_loaded(cx));
             return;
@@ -470,6 +580,7 @@ impl PullRequestDiff {
             .iter()
             .map(|loaded| path_key(&loaded.file.path))
             .collect();
+        let is_first_load = self.files.is_empty();
         let mut commentable_rows = HashMap::default();
         self.splittable.update(cx, |splittable, cx| {
             for path in old_paths {
@@ -491,6 +602,28 @@ impl PullRequestDiff {
         });
         *self.commentable_rows.borrow_mut() = commentable_rows;
         self.files = files;
+        if is_first_load {
+            // Excerpts inserted into an empty multibuffer leave its cursor at the end, where
+            // there would be no next thread or file to move to.
+            for editor in [Some(self.rhs_editor(cx)), self.lhs_editor(cx)]
+                .into_iter()
+                .flatten()
+            {
+                editor.update(cx, |editor, cx| {
+                    let start = editor
+                        .buffer()
+                        .read(cx)
+                        .snapshot(cx)
+                        .anchor_before(Point::zero());
+                    editor.change_selections(
+                        SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| selections.select_anchor_ranges([start..start]),
+                    );
+                });
+            }
+        }
         self.sync_threads(cx);
         if let Some(path) = self.reveal_path.take() {
             self.reveal(path, window, cx);
@@ -685,6 +818,9 @@ impl PullRequestDiff {
         }
         self.configured_lhs_editor = lhs_editor.as_ref().map(|editor| editor.downgrade());
         if let Some(lhs_editor) = &lhs_editor {
+            lhs_editor.update(cx, |editor, cx| {
+                editor.set_allow_git_diff_scrollbar_markers(true, cx)
+            });
             configure_review_gutter(
                 lhs_editor,
                 EditorSide::Lhs,
@@ -868,7 +1004,29 @@ impl PullRequestDiff {
         if self.insert_draft_block(view.clone(), cx) {
             let focus_handle = view.read(cx).editor.focus_handle(cx);
             window.focus(&focus_handle, cx);
+            self.keep_tab_open(cx);
         }
+    }
+
+    /// Turns a preview tab into a regular one, so that an unsent comment isn't lost when
+    /// another file is opened.
+    fn keep_tab_open(&self, cx: &mut Context<Self>) {
+        let item_id = cx.entity_id();
+        let workspace = self.workspace.clone();
+        // Updating the workspace directly would panic when a draft is started from within a
+        // workspace update.
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    if let Some(pane) = workspace.pane_for_item_id(item_id) {
+                        pane.update(cx, |pane, cx| {
+                            pane.unpreview_item_if_preview(item_id);
+                            cx.notify();
+                        });
+                    }
+                })
+                .log_err();
+        });
     }
 
     fn insert_draft_block(&mut self, view: Entity<DraftView>, cx: &mut Context<Self>) -> bool {
@@ -896,6 +1054,33 @@ impl PullRequestDiff {
         true
     }
 
+    /// The cursor's row in the focused editor, preceded by the aligned row of the right editor
+    /// so that it can be compared with positions on both sides of the split view.
+    fn cursor_position(&self, layout: &DiffLayout, cx: &App) -> Option<(u32, EditorSide, u32)> {
+        let focused_editor_id = self.splittable.read(cx).focused_editor().entity_id();
+        let side = if self
+            .lhs_editor(cx)
+            .is_some_and(|editor| editor.entity_id() == focused_editor_id)
+        {
+            EditorSide::Lhs
+        } else {
+            EditorSide::Rhs
+        };
+        let editor = self.side_editor(side, cx)?;
+        let editor = editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let row = editor
+            .selections
+            .newest_anchor()
+            .head()
+            .to_point(&snapshot)
+            .row;
+        let aligned_row = self.aligned_rhs_row(layout, side, row, cx)?;
+        Some((aligned_row, side, row))
+    }
+
+    /// Moves to the next or previous review thread. Like VS Code, navigation stops at the
+    /// first and last threads rather than wrapping around.
     pub(crate) fn go_to_thread(
         &mut self,
         forward: bool,
@@ -914,37 +1099,9 @@ impl PullRequestDiff {
         targets.sort_unstable();
         targets.dedup();
 
-        let focused_editor_id = self.splittable.read(cx).focused_editor().entity_id();
-        let cursor_side = if self
-            .lhs_editor(cx)
-            .is_some_and(|editor| editor.entity_id() == focused_editor_id)
-        {
-            EditorSide::Lhs
-        } else {
-            EditorSide::Rhs
-        };
-        let cursor = self.side_editor(cursor_side, cx).and_then(|editor| {
-            let editor = editor.read(cx);
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            let row = editor
-                .selections
-                .newest_anchor()
-                .head()
-                .to_point(&snapshot)
-                .row;
-            let aligned_row = self.aligned_rhs_row(&layout, cursor_side, row, cx)?;
-            Some((aligned_row, cursor_side, row))
-        });
-        let target = match cursor {
-            Some(cursor) if forward => targets
-                .iter()
-                .find(|target| **target > cursor)
-                .or(targets.first()),
-            Some(cursor) => targets
-                .iter()
-                .rev()
-                .find(|target| **target < cursor)
-                .or(targets.last()),
+        let target = match self.cursor_position(&layout, cx) {
+            Some(cursor) if forward => targets.iter().find(|target| **target > cursor),
+            Some(cursor) => targets.iter().rev().find(|target| **target < cursor),
             None if forward => targets.first(),
             None => targets.last(),
         };
@@ -952,6 +1109,107 @@ impl PullRequestDiff {
             return;
         };
         self.select_row(side, row, Autoscroll::top_relative(4.), window, cx);
+    }
+
+    /// The paths of the pull request's changed files, in the order of the file list.
+    fn ordered_paths(&self, cx: &App) -> Vec<SharedString> {
+        let Some(files) = self.pull_request.read(cx).files() else {
+            return Vec::new();
+        };
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_ref()).collect();
+        file_order(&paths, PullRequestsSettings::get_global(cx).tree_view)
+            .into_iter()
+            .filter_map(|index| files.get(index).map(|file| file.path.clone()))
+            .collect()
+    }
+
+    /// The file before or after the one shown by this single file view.
+    fn adjacent_file(&self, forward: bool, cx: &App) -> Option<SharedString> {
+        let single_file = self.single_file.as_ref()?;
+        let paths = self.ordered_paths(cx);
+        let position = paths.iter().position(|path| path == single_file)?;
+        let adjacent = if forward {
+            position + 1
+        } else {
+            position.checked_sub(1)?
+        };
+        paths.get(adjacent).cloned()
+    }
+
+    /// Opens the next or previous file's changes or, when showing all of the changes, moves
+    /// to that file. Navigation stops at the first and last files.
+    pub(crate) fn go_to_file(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.single_file.is_some() {
+            let Some(path) = self.adjacent_file(forward, cx) else {
+                return;
+            };
+            let store = self.store.clone();
+            let repository = self.pull_request.read(cx).repository().clone();
+            let number = self.pull_request.read(cx).number();
+            crate::defer_workspace_update(
+                &self.workspace,
+                window,
+                cx,
+                move |workspace, window, cx| {
+                    Self::open_file(workspace, store, repository, number, path, true, window, cx)
+                },
+            );
+            return;
+        }
+
+        let layout = self.layout(cx);
+        let mut file_starts: HashMap<language::BufferId, u32> = HashMap::default();
+        for (row, (buffer_id, _, _)) in &layout.rhs.by_row {
+            file_starts
+                .entry(*buffer_id)
+                .and_modify(|start| *start = (*start).min(*row))
+                .or_insert(*row);
+        }
+        let mut starts: Vec<u32> = file_starts.into_values().collect();
+        starts.sort_unstable();
+        let cursor_row = self.cursor_position(&layout, cx).map(|(row, _, _)| row);
+        let target = match cursor_row {
+            Some(row) if forward => starts.iter().find(|start| **start > row),
+            Some(row) => starts
+                .iter()
+                .rposition(|start| *start <= row)
+                .and_then(|current| current.checked_sub(1))
+                .and_then(|previous| starts.get(previous)),
+            None if forward => starts.first(),
+            None => None,
+        };
+        if let Some(&row) = target {
+            self.select_row(
+                EditorSide::Rhs,
+                row,
+                Autoscroll::top_relative(2.),
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn open_all_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let repository = self.pull_request.read(cx).repository().clone();
+        let number = self.pull_request.read(cx).number();
+        let reveal_path = self.single_file.clone();
+        crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
+            Self::open(
+                workspace,
+                store,
+                repository,
+                number,
+                reveal_path,
+                window,
+                cx,
+            )
+        });
     }
 
     /// The number of review threads displayed inline.
@@ -1113,7 +1371,9 @@ impl PullRequestDiff {
                                     pull_request.set_file_viewed(toggle_path.clone(), viewed, cx)
                                 });
                                 task.detach_and_notify_err(this.workspace.clone(), window, cx);
+                                // Folding the only file of a single file view would hide it.
                                 if viewed
+                                    && this.single_file.is_none()
                                     && let Some(buffer_id) = this
                                         .files
                                         .iter()
@@ -1202,6 +1462,14 @@ impl PullRequestDiff {
                     .count()
             })
             .unwrap_or(0);
+        let (has_previous_file, has_next_file) = if self.single_file.is_some() {
+            (
+                self.adjacent_file(false, cx).is_some(),
+                self.adjacent_file(true, cx).is_some(),
+            )
+        } else {
+            (true, true)
+        };
 
         v_flex()
             .w_full()
@@ -1251,6 +1519,17 @@ impl PullRequestDiff {
                         )
                     })
                     .child(div().flex_1())
+                    .when(self.single_file.is_some(), |this| {
+                        this.child(
+                            Button::new("all-changes", "All Changes")
+                                .style(ButtonStyle::Subtle)
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text("Show the Changes of Every File"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_all_changes(window, cx)
+                                })),
+                        )
+                    })
                     .child(DiffStyleControls::new(self.splittable.clone()))
                     .child(
                         Checkbox::new("hide-resolved", ToggleState::from(self.hide_resolved))
@@ -1259,6 +1538,29 @@ impl PullRequestDiff {
                             .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
                                 this.set_hide_resolved(state.selected(), cx)
                             })),
+                    )
+                    .child(
+                        IconButton::new("previous-file", IconName::ChevronLeft)
+                            .icon_size(IconSize::Small)
+                            .disabled(!has_previous_file)
+                            .tooltip(Tooltip::for_action_title(
+                                "Previous File",
+                                &GoToPreviousFile,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go_to_file(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        IconButton::new("next-file", IconName::ChevronRight)
+                            .icon_size(IconSize::Small)
+                            .disabled(!has_next_file)
+                            .tooltip(Tooltip::for_action_title("Next File", &GoToNextFile))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.go_to_file(true, window, cx)
+                                }),
+                            ),
                     )
                     .child(
                         IconButton::new("previous-thread", IconName::ArrowUp)
@@ -2385,6 +2687,12 @@ impl Render for PullRequestDiff {
             .on_action(cx.listener(|this, _: &GoToPreviousThread, window, cx| {
                 this.go_to_thread(false, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &GoToNextFile, window, cx| this.go_to_file(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GoToPreviousFile, window, cx| {
+                this.go_to_file(false, window, cx)
+            }))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_review_bar(cx))
@@ -2403,9 +2711,11 @@ impl Render for PullRequestDiff {
                     .justify_center()
                     .child(
                         Label::new(if self.loading || self.loaded_head.is_none() {
-                            "Loading changes…"
+                            SharedString::from("Loading changes…")
+                        } else if let Some(path) = &self.single_file {
+                            format!("{path} isn't changed by this pull request").into()
                         } else {
-                            "No changed files"
+                            SharedString::from("No changed files")
                         })
                         .color(Color::Muted),
                     )
@@ -2426,12 +2736,20 @@ impl Item for PullRequestDiff {
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
         Label::new(self.tab_content_text(0, cx))
             .color(params.text_color())
+            .when(params.preview, |label| label.italic())
             .truncate()
             .into_any_element()
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        format!("Changes in #{}", self.pull_request.read(cx).number()).into()
+        let number = self.pull_request.read(cx).number();
+        match &self.single_file {
+            Some(path) => {
+                let file_name = path.rsplit('/').next().unwrap_or(path);
+                format!("{file_name} (#{number})").into()
+            }
+            None => format!("Changes in #{number}").into(),
+        }
     }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
@@ -2440,14 +2758,15 @@ impl Item for PullRequestDiff {
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         let pull_request = self.pull_request.read(cx);
-        Some(
-            format!(
-                "Changes in #{}: {}",
-                pull_request.number(),
-                pull_request.title()
-            )
-            .into(),
-        )
+        let changes = format!(
+            "Changes in #{}: {}",
+            pull_request.number(),
+            pull_request.title()
+        );
+        Some(match &self.single_file {
+            Some(path) => format!("{path}\n{changes}").into(),
+            None => changes.into(),
+        })
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -2460,6 +2779,12 @@ impl Item for PullRequestDiff {
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.splittable.deactivated(window, cx);
+    }
+
+    // The view is read-only, so its only edits load the pull request's files, which shouldn't
+    // turn a preview tab into a regular one.
+    fn preserve_preview(&self, _: &App) -> bool {
+        true
     }
 
     fn act_as_type<'a>(

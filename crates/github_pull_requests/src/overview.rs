@@ -489,9 +489,18 @@ impl PullRequestOverview {
         );
     }
 
-    pub(crate) fn open_changes(
+    pub(crate) fn open_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let repository = self.pull_request.read(cx).repository().clone();
+        let number = self.pull_request.read(cx).number();
+        crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
+            PullRequestDiff::open(workspace, store, repository, number, None, window, cx)
+        });
+    }
+
+    fn open_file_changes(
         &mut self,
-        reveal_path: Option<SharedString>,
+        path: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -499,15 +508,7 @@ impl PullRequestOverview {
         let repository = self.pull_request.read(cx).repository().clone();
         let number = self.pull_request.read(cx).number();
         crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
-            PullRequestDiff::open(
-                workspace,
-                store,
-                repository,
-                number,
-                reveal_path,
-                window,
-                cx,
-            )
+            PullRequestDiff::open_file(workspace, store, repository, number, path, true, window, cx)
         });
     }
 
@@ -680,9 +681,11 @@ impl PullRequestOverview {
                                 )
                                 .start_icon(Icon::new(IconName::FileDiff).size(IconSize::Small))
                                 .style(ButtonStyle::Outlined)
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.open_changes(None, window, cx),
-                                )),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_changes(window, cx)
+                                    }),
+                                ),
                             )
                             .when(details.state == PullRequestState::Open, |this| {
                                 this.child(if is_checked_out {
@@ -1012,7 +1015,7 @@ impl PullRequestOverview {
                     .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().colors().element_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_changes(Some(path.clone()), window, cx)
+                        this.open_file_changes(path.clone(), window, cx)
                     }))
                     .child(
                         Icon::new(IconName::FileDiff)

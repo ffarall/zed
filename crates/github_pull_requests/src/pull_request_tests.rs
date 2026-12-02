@@ -85,6 +85,77 @@ fn open_diff(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entit
     })
 }
 
+fn set_tree_view(tree_view: bool, cx: &mut gpui::App) {
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.pull_requests.get_or_insert_default().tree_view = Some(tree_view);
+        });
+    });
+}
+
+fn active_diff(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<PullRequestDiff> {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .active_item_as::<PullRequestDiff>(cx)
+            .expect("a diff should be active")
+    })
+}
+
+fn open_file_diff(
+    workspace: &Entity<Workspace>,
+    path: &str,
+    allow_preview: bool,
+    cx: &mut VisualTestContext,
+) -> Entity<PullRequestDiff> {
+    let store = store(workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestDiff::open_file(
+            workspace,
+            store,
+            RepositoryName::new("zed-industries", "zed"),
+            42,
+            path.to_string().into(),
+            allow_preview,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    active_diff(workspace, cx)
+}
+
+/// The titles of the active pane's tabs and whether each one is a preview tab.
+fn tabs(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    workspace.read_with(cx, |workspace, cx| {
+        let pane = workspace.active_pane().read(cx);
+        pane.items()
+            .map(|item| {
+                (
+                    item.tab_content_text(0, cx).to_string(),
+                    pane.is_active_preview_item(item.item_id()),
+                )
+            })
+            .collect()
+    })
+}
+
+fn cursor_row(diff: &Entity<PullRequestDiff>, cx: &mut VisualTestContext) -> u32 {
+    diff.read_with(cx, |diff, cx| {
+        let editor = diff.rhs_editor(cx);
+        let editor = editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        editor
+            .selections
+            .newest_anchor()
+            .head()
+            .to_point(&snapshot)
+            .row
+    })
+}
+
 fn store(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<PullRequestStore> {
     let store = workspace.update(cx, |workspace, cx| {
         PullRequestStore::for_project(workspace.project(), cx).expect("store should exist")
@@ -216,9 +287,7 @@ async fn test_overview_comment_and_review(cx: &mut TestAppContext) {
     });
 
     // Clicking "Files Changed" runs while the overview is being updated.
-    overview.update_in(cx, |overview, window, cx| {
-        overview.open_changes(None, window, cx)
-    });
+    overview.update_in(cx, |overview, window, cx| overview.open_changes(window, cx));
     cx.run_until_parked();
     let active_diff = workspace.read_with(cx, |workspace, cx| {
         workspace
@@ -357,24 +426,49 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
         rows.sort_unstable();
         rows
     });
-    let cursor_row = |cx: &mut VisualTestContext| {
-        diff.read_with(cx, |diff, cx| {
-            let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
-            diff.rhs_editor(cx)
-                .read(cx)
-                .selections
-                .newest_anchor()
-                .head()
-                .to_point(&snapshot)
-                .row
-        })
-    };
     for expected in &thread_rows {
         diff.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
-        assert_eq!(cursor_row(cx), *expected);
+        assert_eq!(cursor_row(&diff, cx), *expected);
     }
+    // Like VS Code, navigation stops at the last thread instead of wrapping around.
+    diff.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
+    assert_eq!(cursor_row(&diff, cx), thread_rows[thread_rows.len() - 1]);
     diff.update_in(cx, |diff, window, cx| diff.go_to_thread(false, window, cx));
-    assert_eq!(cursor_row(cx), thread_rows[thread_rows.len() - 2]);
+    assert_eq!(cursor_row(&diff, cx), thread_rows[thread_rows.len() - 2]);
+
+    // File navigation moves to the first row of the next or previous file, in the order the
+    // files are displayed, and stops at the first and last files.
+    let file_starts = diff.read_with(cx, |diff, cx| {
+        let row_map = diff.row_map(EditorSide::Rhs, cx);
+        let mut starts: Vec<u32> = diff
+            .files
+            .iter()
+            .filter_map(|loaded| {
+                let buffer_id = loaded.buffer.read(cx).remote_id();
+                row_map
+                    .by_row
+                    .iter()
+                    .filter(|(_, (id, _, _))| *id == buffer_id)
+                    .map(|(row, _)| *row)
+                    .min()
+            })
+            .collect();
+        starts.sort_unstable();
+        starts
+    });
+    assert_eq!(file_starts.len(), 3);
+    for expected in [
+        file_starts[2],
+        file_starts[2],
+        file_starts[1],
+        file_starts[0],
+    ] {
+        let forward = expected == file_starts[2];
+        diff.update_in(cx, |diff, window, cx| diff.go_to_file(forward, window, cx));
+        assert_eq!(cursor_row(&diff, cx), expected);
+    }
+    diff.update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    assert_eq!(cursor_row(&diff, cx), file_starts[0]);
 
     // Start a review with a comment on an added line.
     let start_draft = |side: DiffSide, line: u32, cx: &mut VisualTestContext| {
@@ -554,6 +648,223 @@ async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
         let anchor = snapshot.anchor_before(multi_buffer::MultiBufferPoint::new(0, 0));
         assert_eq!(anchor.to_point(&snapshot).row, 0);
     });
+}
+
+#[gpui::test]
+async fn test_single_file_diff_view(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    cx.update(|cx| set_diff_view_style(DiffViewStyle::Unified, cx));
+    let (workspace, cx) = open_workspace("main", cx).await;
+
+    let client = open_file_diff(&workspace, "src/client.rs", true, cx);
+    client.read_with(cx, |diff, _| {
+        assert_eq!(
+            diff.single_file().map(|path| path.to_string()),
+            Some("src/client.rs".to_string())
+        );
+        let paths: Vec<String> = diff
+            .files
+            .iter()
+            .map(|loaded| loaded.file.path.to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["src/client.rs"],
+            "only the clicked file is loaded"
+        );
+        assert_eq!(diff.thread_blocks.len(), 3);
+    });
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+
+    // Thread navigation stays within the file and stops at its first and last threads.
+    let thread_rows = client.read_with(cx, |diff, _| {
+        let mut rows: Vec<u32> = diff.thread_blocks.values().map(|block| block.row).collect();
+        rows.sort_unstable();
+        rows
+    });
+    for expected in &thread_rows {
+        client.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
+        assert_eq!(cursor_row(&client, cx), *expected);
+    }
+    client.update_in(cx, |diff, window, cx| diff.go_to_thread(true, window, cx));
+    assert_eq!(cursor_row(&client, cx), thread_rows[thread_rows.len() - 1]);
+    for expected in thread_rows.iter().rev().skip(1) {
+        client.update_in(cx, |diff, window, cx| diff.go_to_thread(false, window, cx));
+        assert_eq!(cursor_row(&client, cx), *expected);
+    }
+    client.update_in(cx, |diff, window, cx| diff.go_to_thread(false, window, cx));
+    assert_eq!(cursor_row(&client, cx), thread_rows[0]);
+
+    // Opening another file replaces the preview tab.
+    let retry = open_file_diff(&workspace, "src/retry.rs", true, cx);
+    assert_eq!(tabs(&workspace, cx), vec![("retry.rs (#42)".into(), true)]);
+
+    // Moving between files follows the file list, which shows folders before files.
+    retry.update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+    active_diff(&workspace, cx)
+        .update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("legacy.md (#42)".into(), true)]);
+    active_diff(&workspace, cx)
+        .update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![("legacy.md (#42)".into(), true)],
+        "navigation stops at the first file"
+    );
+    cx.update(|_, cx| set_tree_view(false, cx));
+    active_diff(&workspace, cx)
+        .update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![("retry.rs (#42)".into(), true)],
+        "the flat list keeps the pull request's order"
+    );
+    cx.update(|_, cx| set_tree_view(true, cx));
+    active_diff(&workspace, cx)
+        .update_in(cx, |diff, window, cx| diff.go_to_file(false, window, cx));
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+
+    // Starting a comment keeps the tab open when other files are opened.
+    let client = active_diff(&workspace, cx);
+    client.update_in(cx, |diff, window, cx| {
+        diff.start_draft_at_line("src/client.rs", DiffSide::Right, 7, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(client.read_with(cx, |diff, _| diff.drafts.len()), 1);
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![("client.rs (#42)".into(), false)]
+    );
+    let retry = open_file_diff(&workspace, "src/retry.rs", true, cx);
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![
+            ("client.rs (#42)".into(), false),
+            ("retry.rs (#42)".into(), true)
+        ]
+    );
+
+    // Opening a file without a preview, as when double-clicking it, keeps its tab.
+    let reopened = open_file_diff(&workspace, "src/retry.rs", false, cx);
+    assert_eq!(reopened.entity_id(), retry.entity_id());
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![
+            ("client.rs (#42)".into(), false),
+            ("retry.rs (#42)".into(), false)
+        ]
+    );
+
+    // All of the changes still open in their own tab.
+    retry.update_in(cx, |diff, window, cx| diff.open_all_changes(window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![
+            ("client.rs (#42)".into(), false),
+            ("retry.rs (#42)".into(), false),
+            ("Changes in #42".into(), false)
+        ]
+    );
+    active_diff(&workspace, cx).read_with(cx, |diff, _| {
+        assert_eq!(diff.single_file(), None);
+        assert_eq!(diff.files.len(), 3);
+    });
+}
+
+#[gpui::test]
+async fn test_panel_file_list(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let project = workspace.project().clone();
+        let handle = cx.entity().downgrade();
+        cx.new(|cx| PullRequestsPanel::new(handle, project, window, cx))
+    });
+    cx.run_until_parked();
+
+    // Pull request #42 is listed under the local branches and in the review requests.
+    panel.update(cx, |panel, cx| {
+        panel.toggle_category(1, cx);
+        panel.toggle_pull_request(0, 0, cx);
+    });
+    cx.run_until_parked();
+    let rows = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.file_rows(cx));
+
+    // Like VS Code, files are nested in their folders by default.
+    assert_eq!(
+        rows(cx),
+        vec![
+            "docs/",
+            "  [ ] legacy.md",
+            "src/",
+            "  [ ] client.rs",
+            "  [ ] retry.rs"
+        ]
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_file_row("src/", true, window, cx)
+    });
+    assert_eq!(rows(cx), vec!["docs/", "  [ ] legacy.md", "src/"]);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_file_row("src/", true, window, cx)
+    });
+    assert_eq!(rows(cx).len(), 5);
+
+    // The checkboxes mark files as viewed.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_viewed_row("  [ ] retry.rs", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        github.state().pull_requests[0]
+            .viewed_files
+            .contains("src/retry.rs")
+    );
+    assert_eq!(rows(cx)[4], "  [x] retry.rs");
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_viewed_row("  [x] retry.rs", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(github.state().pull_requests[0].viewed_files.is_empty());
+    assert_eq!(rows(cx)[4], "  [ ] retry.rs");
+
+    // Clicking a file opens its changes in a preview tab, and double-clicking keeps it open.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_file_row("  [ ] client.rs", true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_file_row("  [ ] retry.rs", true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("retry.rs (#42)".into(), true)]);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_file_row("  [ ] retry.rs", false, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("retry.rs (#42)".into(), false)]);
+
+    // The flat list shows each file's path in the pull request's order.
+    cx.update(|_, cx| set_tree_view(false, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        rows(cx),
+        vec![
+            "[ ] src/client.rs",
+            "[ ] src/retry.rs",
+            "[ ] docs/legacy.md"
+        ]
+    );
 }
 
 #[gpui::test]

@@ -744,6 +744,11 @@ pub struct PullRequestsSettingsContent {
     ///
     /// Default: true
     pub show_comments_in_editors: Option<bool>,
+    /// Whether to show a pull request's changed files nested in their folders
+    /// rather than as a flat list.
+    ///
+    /// Default: true
+    pub tree_view: Option<bool>,
     /// The categories listed in the pull requests panel. Queries use GitHub's
     /// search syntax and are limited to the selected repository. `${user}` is
     /// replaced with your GitHub username.
