@@ -7,6 +7,7 @@ pub mod diff_view;
 mod editor_comments;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_github;
+mod file_tree;
 pub mod overview;
 pub mod panel;
 pub mod pull_request;
@@ -185,6 +186,7 @@ pub struct PullRequestsSettings {
     pub dock: workspace::dock::DockPosition,
     pub default_width: gpui::Pixels,
     pub show_comments_in_editors: bool,
+    pub tree_view: bool,
     pub queries: Vec<(SharedString, SharedString)>,
 }
 
@@ -202,6 +204,7 @@ impl Settings for PullRequestsSettings {
                 .map(|width| width.into_gpui())
                 .unwrap_or(gpui::px(320.)),
             show_comments_in_editors: pull_requests.show_comments_in_editors.unwrap_or(true),
+            tree_view: pull_requests.tree_view.unwrap_or(true),
             queries: pull_requests
                 .queries
                 .unwrap_or_default()

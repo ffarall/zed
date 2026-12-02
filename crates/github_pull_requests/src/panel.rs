@@ -14,8 +14,8 @@ use project::Project;
 use settings::{Settings as _, SettingsStore};
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, Disclosure, IconButtonShape, ListItem, ListItemSpacing, PopoverMenu, Tooltip,
-    prelude::*,
+    Checkbox, ContextMenu, Disclosure, ListItem, ListItemSpacing, PopoverMenu, ToggleState,
+    Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -34,6 +34,7 @@ use crate::{
     auth::AuthState,
     components::{avatar, check_icon, format_timestamp, review_decision_icon, state_icon},
     diff_view::PullRequestDiff,
+    file_tree::{FileListEntry, file_list_entries},
     overview::PullRequestOverview,
     pull_request::{PullRequest, PullRequestEvent},
     store::{PullRequestStore, PullRequestStoreEvent},
@@ -44,6 +45,9 @@ actions!(
     [
         /// Toggles focus on the GitHub pull requests panel.
         ToggleFocus,
+        /// Toggles between showing a pull request's changed files nested in their folders and
+        /// as a flat list.
+        ToggleTreeView,
     ]
 );
 
@@ -161,10 +165,18 @@ enum PanelEntry {
         category: usize,
         index: usize,
     },
+    Directory {
+        category: usize,
+        index: usize,
+        path: SharedString,
+        name: SharedString,
+        depth: usize,
+    },
     File {
         category: usize,
         index: usize,
         file_index: usize,
+        depth: usize,
     },
     LoadingFiles {
         category: usize,
@@ -186,6 +198,8 @@ pub struct PullRequestsPanel {
     pub(crate) search_editor: Entity<Editor>,
     pub(crate) categories: Vec<Category>,
     expanded_pull_requests: HashSet<PullRequestKey>,
+    collapsed_directories: HashSet<(PullRequestKey, SharedString)>,
+    tree_view: bool,
     models: HashMap<PullRequestKey, (Entity<PullRequest>, Subscription)>,
     entries: Vec<PanelEntry>,
     selected: Option<usize>,
@@ -244,10 +258,16 @@ impl PullRequestsPanel {
             subscriptions.push(cx.observe(store, |_, _, cx| cx.notify()));
         }
         subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
-            let queries = PullRequestsSettings::get_global(cx).queries.clone();
+            let settings = PullRequestsSettings::get_global(cx);
+            let queries = settings.queries.clone();
+            let tree_view = settings.tree_view;
             if queries != this.queries {
                 this.queries = queries;
                 this.reset_categories(cx);
+            }
+            if tree_view != this.tree_view {
+                this.tree_view = tree_view;
+                this.update_entries(cx);
             }
         }));
         let mut this = Self {
@@ -258,6 +278,8 @@ impl PullRequestsPanel {
             search_editor,
             categories: default_categories(cx),
             expanded_pull_requests: HashSet::default(),
+            collapsed_directories: HashSet::default(),
+            tree_view: PullRequestsSettings::get_global(cx).tree_view,
             models: HashMap::default(),
             entries: Vec::new(),
             selected: None,
@@ -501,25 +523,47 @@ impl PullRequestsPanel {
                             category: category_index,
                             index,
                         });
-                        match self
+                        let files = self
                             .models
                             .get(&key)
-                            .and_then(|(model, _)| model.read(cx).files().map(|files| files.len()))
-                        {
-                            Some(file_count) => {
-                                for file_index in 0..file_count {
-                                    entries.push(PanelEntry::File {
+                            .and_then(|(model, _)| model.read(cx).files());
+                        let Some(files) = files else {
+                            entries.push(PanelEntry::LoadingFiles {
+                                category: category_index,
+                                index,
+                            });
+                            continue;
+                        };
+                        let paths: Vec<&str> =
+                            files.iter().map(|file| file.path.as_ref()).collect();
+                        let is_collapsed = |path: &str| {
+                            self.collapsed_directories
+                                .contains(&(key.clone(), SharedString::from(path.to_string())))
+                        };
+                        entries.extend(
+                            file_list_entries(&paths, self.tree_view, is_collapsed)
+                                .into_iter()
+                                .map(|entry| match entry {
+                                    FileListEntry::Directory { path, name, depth } => {
+                                        PanelEntry::Directory {
+                                            category: category_index,
+                                            index,
+                                            path,
+                                            name,
+                                            depth,
+                                        }
+                                    }
+                                    FileListEntry::File {
+                                        index: file_index,
+                                        depth,
+                                    } => PanelEntry::File {
                                         category: category_index,
                                         index,
                                         file_index,
-                                    });
-                                }
-                            }
-                            None => entries.push(PanelEntry::LoadingFiles {
-                                category: category_index,
-                                index,
-                            }),
-                        }
+                                        depth,
+                                    },
+                                }),
+                        );
                     }
                     if *has_next_page {
                         entries.push(PanelEntry::LoadMore(category_index));
@@ -549,7 +593,7 @@ impl PullRequestsPanel {
         self.update_entries(cx);
     }
 
-    fn toggle_pull_request(&mut self, category: usize, index: usize, cx: &mut Context<Self>) {
+    pub fn toggle_pull_request(&mut self, category: usize, index: usize, cx: &mut Context<Self>) {
         let Some(summary) = self.summary(category, index).cloned() else {
             return;
         };
@@ -559,6 +603,31 @@ impl PullRequestsPanel {
             self.ensure_model(&summary, cx);
         }
         self.update_entries(cx);
+    }
+
+    fn toggle_directory(
+        &mut self,
+        category: usize,
+        index: usize,
+        path: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(summary) = self.summary(category, index) else {
+            return;
+        };
+        let key = ((summary.repository.clone(), summary.number), path);
+        if !self.collapsed_directories.remove(&key) {
+            self.collapsed_directories.insert(key);
+        }
+        self.update_entries(cx);
+    }
+
+    fn toggle_tree_view(&mut self, _: &ToggleTreeView, _: &mut Window, cx: &mut Context<Self>) {
+        let tree_view = PullRequestsSettings::get_global(cx).tree_view;
+        let fs = self.project.read(cx).fs().clone();
+        settings::update_settings_file(fs, cx, move |settings, _| {
+            settings.pull_requests.get_or_insert_default().tree_view = Some(!tree_view);
+        });
     }
 
     fn ensure_model(
@@ -608,7 +677,6 @@ impl PullRequestsPanel {
     fn open_changes(
         &mut self,
         summary: &PullRequestSummary,
-        reveal_path: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -618,16 +686,54 @@ impl PullRequestsPanel {
         let repository = summary.repository.clone();
         let number = summary.number;
         crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
-            PullRequestDiff::open(
+            PullRequestDiff::open(workspace, store, repository, number, None, window, cx);
+        });
+    }
+
+    fn open_file_changes(
+        &mut self,
+        summary: &PullRequestSummary,
+        path: SharedString,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let repository = summary.repository.clone();
+        let number = summary.number;
+        crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
+            PullRequestDiff::open_file(
                 workspace,
                 store,
                 repository,
                 number,
-                reveal_path,
+                path,
+                allow_preview,
                 window,
                 cx,
             );
         });
+    }
+
+    fn set_file_viewed(
+        &mut self,
+        summary: &PullRequestSummary,
+        path: SharedString,
+        viewed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self
+            .models
+            .get(&(summary.repository.clone(), summary.number))
+            .map(|(model, _)| model.clone())
+        else {
+            return;
+        };
+        let task = model.update(cx, |model, cx| model.set_file_viewed(path, viewed, cx));
+        task.detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     fn checkout(
@@ -642,7 +748,15 @@ impl PullRequestsPanel {
         crate::checkout_pull_request(model, self.workspace.clone(), window, cx);
     }
 
-    fn activate_entry(&mut self, entry: PanelEntry, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens or toggles an entry. Files open in a preview tab unless `allow_preview` is unset,
+    /// as when they are double-clicked.
+    fn activate_entry(
+        &mut self,
+        entry: PanelEntry,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match entry {
             PanelEntry::Category(index) => self.toggle_category(index, cx),
             PanelEntry::PullRequest { category, index } => {
@@ -661,18 +775,25 @@ impl PullRequestsPanel {
             }
             PanelEntry::AllChanges { category, index } => {
                 if let Some(summary) = self.summary(category, index).cloned() {
-                    self.open_changes(&summary, None, window, cx);
+                    self.open_changes(&summary, window, cx);
                 }
             }
+            PanelEntry::Directory {
+                category,
+                index,
+                path,
+                ..
+            } => self.toggle_directory(category, index, path, cx),
             PanelEntry::File {
                 category,
                 index,
                 file_index,
+                ..
             } => {
                 if let Some(summary) = self.summary(category, index).cloned()
                     && let Some(path) = self.file(&summary, file_index, cx).map(|file| file.path)
                 {
-                    self.open_changes(&summary, Some(path), window, cx);
+                    self.open_file_changes(&summary, path, allow_preview, window, cx);
                 }
             }
             PanelEntry::LoadMore(category) => self.load_category(category, true, cx),
@@ -731,7 +852,7 @@ impl PullRequestsPanel {
             .selected
             .and_then(|index| self.entries.get(index).cloned())
         {
-            self.activate_entry(entry, window, cx);
+            self.activate_entry(entry, true, window, cx);
         }
     }
 
@@ -831,7 +952,7 @@ impl PullRequestsPanel {
             .entry("View Changes", None, move |window, cx| {
                 changes_this
                     .update(cx, |this, cx| {
-                        this.open_changes(&changes_summary, None, window, cx)
+                        this.open_changes(&changes_summary, window, cx)
                     })
                     .log_err();
             })
@@ -884,9 +1005,9 @@ impl PullRequestsPanel {
             .toggle_state(selected)
             .on_click(cx.listener({
                 let entry = entry.clone();
-                move |this, _: &ClickEvent, window, cx| {
+                move |this, event: &ClickEvent, window, cx| {
                     this.selected = Some(index);
-                    this.activate_entry(entry.clone(), window, cx);
+                    this.activate_entry(entry.clone(), event.click_count() <= 1, window, cx);
                 }
             }));
 
@@ -1089,10 +1210,64 @@ impl PullRequestsPanel {
                     )
                     .into_any_element()
             }
+            PanelEntry::Directory {
+                category,
+                index: pull_request_index,
+                path,
+                name,
+                depth,
+            } => {
+                let expanded = self
+                    .summary(category, pull_request_index)
+                    .is_some_and(|summary| {
+                        !self
+                            .collapsed_directories
+                            .contains(&((summary.repository.clone(), summary.number), path.clone()))
+                    });
+                let level = 3 + depth;
+                base.indent_level(level)
+                    .child(indent_spacer(level))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                Disclosure::new(
+                                    SharedString::from(format!(
+                                        "directory-disclosure-{category}-{pull_request_index}-{path}"
+                                    )),
+                                    expanded,
+                                )
+                                .on_click(cx.listener({
+                                    move |this, _, _, cx| {
+                                        this.toggle_directory(
+                                            category,
+                                            pull_request_index,
+                                            path.clone(),
+                                            cx,
+                                        )
+                                    }
+                                })),
+                            )
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::FolderOpen
+                                } else {
+                                    IconName::Folder
+                                })
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                            )
+                            .child(Label::new(name).size(LabelSize::Small).truncate()),
+                    )
+                    .into_any_element()
+            }
             PanelEntry::File {
                 category,
                 index,
                 file_index,
+                depth,
             } => {
                 let Some(summary) = self.summary(category, index).cloned() else {
                     return div().into_any_element();
@@ -1105,10 +1280,11 @@ impl PullRequestsPanel {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| file.path.to_string());
+                // The tree shows each file below its folder instead.
                 let directory = path
                     .parent()
                     .map(|parent| parent.to_string_lossy().to_string())
-                    .filter(|parent| !parent.is_empty());
+                    .filter(|parent| !self.tree_view && !parent.is_empty());
                 let (status_label, status_color) = match file.status {
                     FileChangeStatus::Added | FileChangeStatus::Copied => ("A", Color::Created),
                     FileChangeStatus::Removed => ("D", Color::Deleted),
@@ -1116,17 +1292,51 @@ impl PullRequestsPanel {
                     _ => ("M", Color::Modified),
                 };
                 let viewed = file.viewed_state == ViewedState::Viewed;
-                let model = self
-                    .models
-                    .get(&(summary.repository.clone(), summary.number))
-                    .map(|(model, _)| model.clone());
-                let path_for_toggle = file.path.clone();
-                base.indent_level(3)
-                    .child(indent_spacer(3))
+                let level = 3 + depth;
+                let checkbox_path = file.path.clone();
+                base.indent_level(level)
+                    .child(indent_spacer(level))
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .id(SharedString::from(format!(
+                                        "viewed-{category}-{index}-{}",
+                                        file.path
+                                    )))
+                                    .tooltip(Tooltip::text(if viewed {
+                                        "Mark as Not Viewed"
+                                    } else {
+                                        "Mark as Viewed"
+                                    }))
+                                    .child(
+                                        Checkbox::new(
+                                            SharedString::from(format!(
+                                                "viewed-checkbox-{category}-{index}-{}",
+                                                file.path
+                                            )),
+                                            ToggleState::from(viewed),
+                                        )
+                                        .on_click(
+                                            cx.listener(
+                                                move |this, state: &ToggleState, window, cx| {
+                                                    this.set_file_viewed(
+                                                        &summary,
+                                                        checkbox_path.clone(),
+                                                        state.selected(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
                             .child(
                                 Label::new(status_label)
                                     .size(LabelSize::XSmall)
@@ -1144,44 +1354,6 @@ impl PullRequestsPanel {
                                         .size(LabelSize::XSmall)
                                         .color(Color::Muted)
                                         .truncate(),
-                                )
-                            })
-                            .child(div().flex_1())
-                            .when_some(model, |this, model| {
-                                this.child(
-                                    IconButton::new(
-                                        ("viewed", index * 100_000 + file_index),
-                                        if viewed {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Eye
-                                        },
-                                    )
-                                    .shape(IconButtonShape::Square)
-                                    .icon_size(IconSize::XSmall)
-                                    .icon_color(if viewed { Color::Success } else { Color::Muted })
-                                    .tooltip(Tooltip::text(if viewed {
-                                        "Mark as Not Viewed"
-                                    } else {
-                                        "Mark as Viewed"
-                                    }))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            let task = model.update(cx, |model, cx| {
-                                                model.set_file_viewed(
-                                                    path_for_toggle.clone(),
-                                                    !viewed,
-                                                    cx,
-                                                )
-                                            });
-                                            task.detach_and_notify_err(
-                                                this.workspace.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        },
-                                    )),
                                 )
                             }),
                     )
@@ -1301,6 +1473,22 @@ impl PullRequestsPanel {
             .child(div().flex_1())
             .when(session.is_some(), |this| {
                 this.child(
+                    IconButton::new("toggle-tree-view", IconName::ListTree)
+                        .icon_size(IconSize::Small)
+                        .toggle_state(self.tree_view)
+                        .tooltip(Tooltip::for_action_title(
+                            if self.tree_view {
+                                "View Files as List"
+                            } else {
+                                "View Files as Tree"
+                            },
+                            &ToggleTreeView,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_tree_view(&ToggleTreeView, window, cx)
+                        })),
+                )
+                .child(
                     IconButton::new("refresh", IconName::RotateCw)
                         .icon_size(IconSize::Small)
                         .tooltip(Tooltip::for_action_title("Refresh", &Refresh))
@@ -1554,6 +1742,93 @@ impl PullRequestsPanel {
     }
 }
 
+#[cfg(test)]
+impl PullRequestsPanel {
+    /// Describes the rows of the expanded pull requests' changed files, indented by depth.
+    pub(crate) fn file_rows(&self, cx: &App) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| self.describe_file_row(entry, cx))
+            .collect()
+    }
+
+    fn describe_file_row(&self, entry: &PanelEntry, cx: &App) -> Option<String> {
+        match entry {
+            PanelEntry::Directory { name, depth, .. } => {
+                Some(format!("{}{name}/", "  ".repeat(*depth)))
+            }
+            PanelEntry::File {
+                category,
+                index,
+                file_index,
+                depth,
+            } => {
+                let summary = self.summary(*category, *index)?;
+                let file = self.file(summary, *file_index, cx)?;
+                let checkbox = if file.viewed_state == ViewedState::Viewed {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let name = if self.tree_view {
+                    file.path.rsplit('/').next().unwrap_or_default().to_string()
+                } else {
+                    file.path.to_string()
+                };
+                Some(format!("{}{checkbox} {name}", "  ".repeat(*depth)))
+            }
+            _ => None,
+        }
+    }
+
+    fn file_row(&self, row: &str, cx: &App) -> Option<PanelEntry> {
+        self.entries
+            .iter()
+            .find(|entry| self.describe_file_row(entry, cx).as_deref() == Some(row))
+            .cloned()
+    }
+
+    /// Clicks a row described by [`Self::file_rows`].
+    pub(crate) fn click_file_row(
+        &mut self,
+        row: &str,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .file_row(row, cx)
+            .unwrap_or_else(|| panic!("no row {row:?} in {:?}", self.file_rows(cx)));
+        self.activate_entry(entry, allow_preview, window, cx);
+    }
+
+    /// Clicks the Viewed checkbox of a file row described by [`Self::file_rows`].
+    pub(crate) fn toggle_viewed_row(
+        &mut self,
+        row: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PanelEntry::File {
+            category,
+            index,
+            file_index,
+            ..
+        }) = self.file_row(row, cx)
+        else {
+            panic!("no file row {row:?} in {:?}", self.file_rows(cx));
+        };
+        let summary = self.summary(category, index).cloned();
+        let file = summary
+            .as_ref()
+            .and_then(|summary| self.file(summary, file_index, cx));
+        if let (Some(summary), Some(file)) = (summary, file) {
+            let viewed = file.viewed_state != ViewedState::Viewed;
+            self.set_file_viewed(&summary, file.path, viewed, window, cx);
+        }
+    }
+}
+
 impl Render for PullRequestsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
@@ -1590,6 +1865,7 @@ impl Render for PullRequestsPanel {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(Self::toggle_tree_view))
             .on_action(
                 cx.listener(|this, _: &editor::actions::Newline, window, cx| {
                     this.submit_search(window, cx)

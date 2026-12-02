@@ -3626,6 +3626,7 @@ fn run_pull_requests_visual_tests(
         api::RepositoryName, diff_view::PullRequestDiff, fake_github,
         overview::PullRequestOverview, panel::PullRequestsPanel, store::PullRequestStore,
     };
+    use gpui::{BorrowAppContext as _, TaskExt as _};
 
     let temp_dir = tempfile::tempdir()?;
     let temp_path = temp_dir.keep();
@@ -3725,8 +3726,32 @@ fn run_pull_requests_visual_tests(
         .block_test(PullRequestsPanel::load(weak_workspace, async_window_cx))?;
     cx.background_executor.forbid_parking();
     workspace_window.update(cx, |workspace, window, cx| {
-        workspace.add_panel(panel, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
         workspace.open_panel::<PullRequestsPanel>(window, cx);
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let repository = RepositoryName::new("zed-industries", "zed");
+    // Show the changed files of the checked out branch's pull request, one of them viewed.
+    panel.update(cx, |panel, cx| panel.toggle_pull_request(0, 0, cx));
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    workspace_window.update(cx, |workspace, _, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx)
+            && let Ok(pull_request) = store.update(cx, |store, cx| {
+                store.pull_request(repository.clone(), 42, cx)
+            })
+        {
+            pull_request
+                .update(cx, |pull_request, cx| {
+                    pull_request.set_file_viewed("src/retry.rs".into(), true, cx)
+                })
+                .detach_and_log_err(cx);
+        }
     })?;
     for _ in 0..10 {
         cx.advance_clock(Duration::from_millis(100));
@@ -3739,7 +3764,6 @@ fn run_pull_requests_visual_tests(
         update_baseline,
     )];
 
-    let repository = RepositoryName::new("zed-industries", "zed");
     workspace_window.update(cx, |workspace, window, cx| {
         if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
             PullRequestOverview::open(workspace, store, repository.clone(), 42, window, cx);
@@ -3791,6 +3815,49 @@ fn run_pull_requests_visual_tests(
     }
     results.push(run_visual_test(
         "pull_request_draft_comment",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestDiff::open_file(
+                workspace,
+                store,
+                repository.clone(),
+                42,
+                "src/client.rs".into(),
+                true,
+                window,
+                cx,
+            );
+        }
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_file_diff",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.pull_requests.get_or_insert_default().tree_view = Some(false);
+            });
+        });
+    });
+    for _ in 0..5 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_requests_panel_list",
         workspace_window.into(),
         cx,
         update_baseline,
