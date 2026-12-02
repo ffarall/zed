@@ -4004,7 +4004,7 @@ fn run_live_pull_requests_visual_tests(
     workspace_window.update(cx, |workspace, window, cx| {
         if let Some(diff) = workspace.active_item_as::<PullRequestDiff>(cx) {
             window.focus(
-                &gpui::Focusable::focus_handle(diff.read(cx).editor(), cx),
+                &gpui::Focusable::focus_handle(&diff.read(cx).rhs_editor(cx), cx),
                 cx,
             );
             println!(

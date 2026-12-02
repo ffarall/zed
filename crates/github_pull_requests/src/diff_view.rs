@@ -1,5 +1,7 @@
 use std::{
     any::{Any, TypeId},
+    cell::RefCell,
+    mem,
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -10,25 +12,26 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    Addon, Anchor, Editor, EditorEvent, MultiBuffer, SelectionEffects,
+    Addon, Anchor, DiffStyleControls, Editor, EditorEvent, EditorSettings, MultiBuffer, RowInfo,
+    SelectionEffects, SplittableEditor,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
-    multibuffer_context_lines,
+    scroll::Autoscroll,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
+    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, FontWeight, Render, SharedString, Subscription, Task,
     WeakEntity, Window, actions,
 };
 use language::{
-    Buffer, Capability, DiskState, LanguageRegistry, LineEnding, OffsetRangeExt as _, Point,
-    ReplicaId, Rope, TextBuffer,
+    Buffer, Capability, DiskState, LanguageRegistry, LineEnding, Point, ReplicaId, Rope, TextBuffer,
 };
 use multi_buffer::{MultiBufferRow, PathKey, ToPoint as _};
 use project::{Project, ProjectPath, WorktreeId};
+use settings::Settings as _;
 use ui::{Checkbox, IconButtonShape, ToggleState, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
-    Item, ItemNavHistory, Workspace,
+    Item, ItemHandle as _, ItemNavHistory, Workspace,
     item::{ItemEvent, TabContentParams},
     notifications::NotifyTaskExt as _,
     searchable::SearchableItemHandle,
@@ -124,6 +127,14 @@ pub(crate) struct LoadedFile {
     diff: Entity<BufferDiff>,
 }
 
+/// The two editors of the split view. The unified view only has [`EditorSide::Rhs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EditorSide {
+    Lhs,
+    Rhs,
+}
+
+/// Maps the rows of one of the view's multibuffers to lines of the pull request's files.
 #[derive(Default)]
 pub(crate) struct RowMap {
     pub(crate) by_row: HashMap<u32, (language::BufferId, DiffSide, u32)>,
@@ -131,16 +142,32 @@ pub(crate) struct RowMap {
     pub(crate) left: HashMap<(language::BufferId, u32), u32>,
 }
 
+struct DiffLayout {
+    rhs: RowMap,
+    lhs: Option<RowMap>,
+}
+
 pub(crate) struct ThreadBlock {
     block_id: CustomBlockId,
+    editor: WeakEntity<Editor>,
     pub(crate) view: Entity<ThreadView>,
+    pub(crate) side: EditorSide,
     pub(crate) row: u32,
 }
 
 pub(crate) struct DraftBlock {
     block_id: CustomBlockId,
+    pub(crate) editor: WeakEntity<Editor>,
     pub(crate) view: Entity<DraftView>,
 }
+
+/// The rows GitHub accepts review comments on, keyed by the buffer displaying them: a file's
+/// buffer for its new version and its diff's base text buffer for its old version.
+type CommentableRows = Rc<RefCell<HashMap<language::BufferId, Vec<Range<u32>>>>>;
+
+/// GitHub only accepts review comments on the lines of a diff's hunks, which include this
+/// many unchanged lines around each change.
+const DIFF_CONTEXT_LINES: u32 = 3;
 
 pub struct PullRequestDiff {
     workspace: WeakEntity<Workspace>,
@@ -148,8 +175,9 @@ pub struct PullRequestDiff {
     pull_request: Entity<PullRequest>,
     project: Entity<Project>,
     language_registry: Arc<LanguageRegistry>,
-    pub(crate) multibuffer: Entity<MultiBuffer>,
-    editor: Entity<Editor>,
+    splittable: Entity<SplittableEditor>,
+    configured_lhs_editor: Option<WeakEntity<Editor>>,
+    commentable_rows: CommentableRows,
     pub(crate) files: Vec<LoadedFile>,
     loaded_head: Option<SharedString>,
     loading: bool,
@@ -167,7 +195,7 @@ impl EventEmitter<EditorEvent> for PullRequestDiff {}
 
 impl Focusable for PullRequestDiff {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        self.splittable.focus_handle(cx)
     }
 }
 
@@ -223,7 +251,7 @@ impl PullRequestDiff {
                     return;
                 }
             };
-        let workspace_handle = cx.entity().downgrade();
+        let workspace_handle = cx.entity();
         let project = workspace.project().clone();
         let diff = cx.new(|cx| {
             Self::new(
@@ -240,7 +268,7 @@ impl PullRequestDiff {
     }
 
     fn new(
-        workspace: WeakEntity<Workspace>,
+        workspace: Entity<Workspace>,
         store: Entity<PullRequestStore>,
         pull_request: Entity<PullRequest>,
         project: Entity<Project>,
@@ -254,28 +282,36 @@ impl PullRequestDiff {
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
+        let splittable = cx.new(|cx| {
+            let splittable = SplittableEditor::new(
+                EditorSettings::get_global(cx).diff_view_style,
+                multibuffer.clone(),
+                project.clone(),
+                workspace.clone(),
+                window,
+                cx,
+            );
+            splittable.set_diff_hunk_renderer(Some(Arc::new(editor::HiddenDiffHunkRenderer)), cx);
+            splittable
+        });
+        let commentable_rows = CommentableRows::default();
+        let rhs_editor = splittable.read(cx).rhs_editor().clone();
         let diff_view = cx.weak_entity();
-        let editor = cx.new(|cx| {
-            let mut editor =
-                Editor::for_multibuffer(multibuffer.clone(), Some(project.clone()), window, cx);
+        rhs_editor.update(cx, |editor, cx| {
             editor.set_read_only(true);
             editor.set_show_bookmarks(false, cx);
             editor.set_show_breakpoints(false, cx);
-            editor.set_diff_hunk_renderer(Some(Arc::new(editor::HiddenDiffHunkRenderer)), cx);
-            editor.register_addon(ReviewAddon { diff_view });
-            editor
+            editor.register_addon(ReviewAddon {
+                diff_view: diff_view.clone(),
+            });
         });
-        let handler_target = cx.weak_entity();
-        editor.update(cx, |editor, cx| {
-            editor.set_diff_review_handler(
-                Some(Rc::new(move |range, window, cx| {
-                    handler_target
-                        .update(cx, |this, cx| this.start_draft(range, window, cx))
-                        .log_err();
-                })),
-                cx,
-            );
-        });
+        configure_review_gutter(
+            &rhs_editor,
+            EditorSide::Rhs,
+            diff_view,
+            commentable_rows.clone(),
+            cx,
+        );
 
         let subscriptions = vec![
             cx.subscribe_in(
@@ -292,19 +328,22 @@ impl PullRequestDiff {
                     }
                 },
             ),
-            cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            cx.subscribe(&splittable, |_, _, event: &EditorEvent, cx| {
                 cx.emit(event.clone());
             }),
+            // Splitting creates a new left editor, and unsplitting drops it.
+            cx.observe(&splittable, |this, _, cx| this.sync_split_layout(cx)),
         ];
 
         let mut this = Self {
-            workspace,
+            workspace: workspace.downgrade(),
             store,
             pull_request,
             project,
             language_registry,
-            multibuffer,
-            editor,
+            splittable,
+            configured_lhs_editor: None,
+            commentable_rows,
             files: Vec::new(),
             loaded_head: None,
             loading: false,
@@ -325,8 +364,21 @@ impl PullRequestDiff {
         &self.pull_request
     }
 
-    pub fn editor(&self) -> &Entity<Editor> {
-        &self.editor
+    /// The editor showing the new version of the files, or the whole diff when unified.
+    pub fn rhs_editor(&self, cx: &App) -> Entity<Editor> {
+        self.splittable.read(cx).rhs_editor().clone()
+    }
+
+    /// The editor showing the old version of the files, while the diff is split.
+    pub fn lhs_editor(&self, cx: &App) -> Option<Entity<Editor>> {
+        self.splittable.read(cx).lhs_editor().cloned()
+    }
+
+    fn side_editor(&self, side: EditorSide, cx: &App) -> Option<Entity<Editor>> {
+        match side {
+            EditorSide::Lhs => self.lhs_editor(cx),
+            EditorSide::Rhs => Some(self.rhs_editor(cx)),
+        }
     }
 
     fn ensure_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,42 +454,42 @@ impl PullRequestDiff {
     }
 
     fn set_files(&mut self, files: Vec<LoadedFile>, window: &mut Window, cx: &mut Context<Self>) {
-        let block_ids: HashSet<CustomBlockId> = self
+        let blocks: Vec<_> = self
             .thread_blocks
             .drain()
-            .map(|(_, block)| block.block_id)
-            .chain(self.drafts.drain(..).map(|draft| draft.block_id))
+            .map(|(_, block)| (block.editor, block.block_id))
+            .chain(
+                self.drafts
+                    .drain(..)
+                    .map(|draft| (draft.editor, draft.block_id)),
+            )
             .collect();
-        self.editor
-            .update(cx, |editor, cx| editor.remove_blocks(block_ids, None, cx));
-        self.multibuffer.update(cx, |multibuffer, cx| {
-            multibuffer.clear(cx);
+        remove_editor_blocks(blocks, cx);
+        let old_paths: Vec<PathKey> = self
+            .files
+            .iter()
+            .map(|loaded| path_key(&loaded.file.path))
+            .collect();
+        let mut commentable_rows = HashMap::default();
+        self.splittable.update(cx, |splittable, cx| {
+            for path in old_paths {
+                splittable.remove_excerpts_for_path(path, cx);
+            }
             for loaded in &files {
-                let buffer_snapshot = loaded.buffer.read(cx).snapshot();
-                let diff_snapshot = loaded.diff.read(cx).snapshot(cx);
-                let mut ranges: Vec<Range<Point>> = diff_snapshot
-                    .hunks(&buffer_snapshot)
-                    .map(|hunk| hunk.buffer_range.to_point(&buffer_snapshot))
-                    .collect();
-                if ranges.is_empty() {
-                    ranges.push(Point::zero()..buffer_snapshot.max_point());
-                }
-                let path_key = PathKey::with_sort_prefix(
-                    FILE_SORT_PREFIX,
-                    RelPath::from_unix_str(loaded.file.path.as_ref())
-                        .map(|path| path.into_arc())
-                        .unwrap_or_else(|_| RelPath::empty_arc()),
-                );
-                multibuffer.update_excerpts_for_path(
-                    path_key,
+                commentable_rows.extend(commentable_rows_for(&loaded.buffer, &loaded.diff, cx));
+                // Whole files are shown, like in VS Code, rather than only the changed hunks.
+                let max_point = loaded.buffer.read(cx).max_point();
+                splittable.update_excerpts_for_path(
+                    path_key(&loaded.file.path),
                     loaded.buffer.clone(),
-                    ranges,
-                    multibuffer_context_lines(cx),
+                    [Point::zero()..max_point],
+                    0,
+                    loaded.diff.clone(),
                     cx,
                 );
-                multibuffer.add_diff(loaded.diff.clone(), cx);
             }
         });
+        *self.commentable_rows.borrow_mut() = commentable_rows;
         self.files = files;
         self.sync_threads(cx);
         if let Some(path) = self.reveal_path.take() {
@@ -452,26 +504,46 @@ impl PullRequestDiff {
             return;
         };
         let buffer_id = loaded.buffer.read(cx).remote_id();
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let row_map = self.build_row_map(cx);
-        let first_row = row_map
+        let first_row = self
+            .row_map(EditorSide::Rhs, cx)
             .by_row
             .iter()
             .filter(|(_, (id, _, _))| *id == buffer_id)
             .map(|(row, _)| *row)
             .min();
         if let Some(row) = first_row {
-            let anchor = snapshot.anchor_before(Point::new(row, 0));
-            self.editor.update(cx, |editor, cx| {
-                editor.change_selections(
-                    SelectionEffects::scroll(editor::scroll::Autoscroll::top_relative(2.)),
-                    window,
-                    cx,
-                    |selections| selections.select_anchor_ranges([anchor..anchor]),
-                );
-            });
-            window.focus(&self.editor.focus_handle(cx), cx);
+            self.select_row(
+                EditorSide::Rhs,
+                row,
+                Autoscroll::top_relative(2.),
+                window,
+                cx,
+            );
         }
+    }
+
+    fn select_row(
+        &self,
+        side: EditorSide,
+        row: u32,
+        autoscroll: Autoscroll,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(editor) = self.side_editor(side, cx) else {
+            return;
+        };
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let anchor = snapshot.anchor_before(Point::new(row, 0));
+            editor.change_selections(
+                SelectionEffects::scroll(autoscroll),
+                window,
+                cx,
+                |selections| selections.select_anchor_ranges([anchor..anchor]),
+            );
+        });
+        window.focus(&editor.focus_handle(cx), cx);
     }
 
     fn file_for_buffer(&self, buffer_id: language::BufferId, cx: &App) -> Option<&LoadedFile> {
@@ -480,68 +552,167 @@ impl PullRequestDiff {
             .find(|loaded| loaded.buffer.read(cx).remote_id() == buffer_id)
     }
 
-    pub(crate) fn build_row_map(&self, cx: &App) -> RowMap {
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        // Deleted rows report the id of the diff's base text buffer.
-        let base_buffers: HashMap<language::BufferId, language::BufferId> = self
-            .files
-            .iter()
-            .map(|loaded| {
-                (
-                    loaded.diff.read(cx).base_text_buffer().read(cx).remote_id(),
-                    loaded.buffer.read(cx).remote_id(),
-                )
-            })
-            .collect();
+    pub(crate) fn row_map(&self, side: EditorSide, cx: &App) -> RowMap {
         let mut map = RowMap::default();
+        let Some(editor) = self.side_editor(side, cx) else {
+            return map;
+        };
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+        // Lines of a file's old version are displayed from its diff's base text buffer.
+        let mut displayed_by: HashMap<language::BufferId, (language::BufferId, DiffSide)> =
+            HashMap::default();
+        for loaded in &self.files {
+            let buffer_id = loaded.buffer.read(cx).remote_id();
+            let base_buffer_id = loaded.diff.read(cx).base_text_buffer().read(cx).remote_id();
+            displayed_by.insert(buffer_id, (buffer_id, DiffSide::Right));
+            displayed_by.insert(base_buffer_id, (buffer_id, DiffSide::Left));
+        }
         for info in snapshot.row_infos(MultiBufferRow(0)) {
-            let (Some(buffer_id), Some(buffer_row), Some(row)) =
+            let (Some(displayed_buffer_id), Some(line), Some(row)) =
                 (info.buffer_id, info.buffer_row, info.multibuffer_row)
             else {
                 continue;
             };
-            let (buffer_id, side) = if info.diff_status.is_some_and(|status| status.is_deleted()) {
-                match base_buffers.get(&buffer_id) {
-                    Some(buffer_id) => (*buffer_id, DiffSide::Left),
-                    None => continue,
-                }
-            } else {
-                (buffer_id, DiffSide::Right)
+            let Some(&(buffer_id, diff_side)) = displayed_by.get(&displayed_buffer_id) else {
+                continue;
             };
-            let lookup = match side {
+            let lookup = match diff_side {
                 DiffSide::Left => &mut map.left,
                 DiffSide::Right => &mut map.right,
             };
-            if lookup.contains_key(&(buffer_id, buffer_row)) {
+            if lookup.contains_key(&(buffer_id, line)) {
                 continue;
             }
-            lookup.insert((buffer_id, buffer_row), row.0);
-            map.by_row.insert(row.0, (buffer_id, side, buffer_row));
+            lookup.insert((buffer_id, line), row.0);
+            map.by_row.insert(row.0, (buffer_id, diff_side, line));
         }
         map
     }
 
-    /// Finds the multibuffer row a thread should be displayed under.
-    fn row_for_thread(&self, thread: &ReviewThread, row_map: &RowMap, cx: &App) -> Option<u32> {
+    fn layout(&self, cx: &App) -> DiffLayout {
+        DiffLayout {
+            rhs: self.row_map(EditorSide::Rhs, cx),
+            lhs: self
+                .lhs_editor(cx)
+                .map(|_| self.row_map(EditorSide::Lhs, cx)),
+        }
+    }
+
+    /// Finds the editor and row displaying a zero-based line of a file.
+    fn place(
+        &self,
+        layout: &DiffLayout,
+        path: &str,
+        side: DiffSide,
+        line: u32,
+        cx: &App,
+    ) -> Option<(EditorSide, u32)> {
         let loaded = self
             .files
             .iter()
-            .find(|loaded| loaded.file.path == thread.path)?;
+            .find(|loaded| loaded.file.path.as_ref() == path)?;
         let buffer_id = loaded.buffer.read(cx).remote_id();
-        // Outdated threads refer to an older version of the file, so like
-        // GitHub's file view they are only listed in the description.
-        let line = thread.line?.checked_sub(1)?;
-        match thread.diff_side {
-            DiffSide::Right => row_map.right.get(&(buffer_id, line)).copied(),
-            DiffSide::Left => row_map.left.get(&(buffer_id, line)).copied().or_else(|| {
-                let buffer_snapshot = loaded.buffer.read(cx).text_snapshot();
-                let buffer_point = loaded
+        match (side, &layout.lhs) {
+            (DiffSide::Right, _) => layout
+                .rhs
+                .right
+                .get(&(buffer_id, line))
+                .map(|row| (EditorSide::Rhs, *row)),
+            (DiffSide::Left, Some(lhs)) => lhs
+                .left
+                .get(&(buffer_id, line))
+                .map(|row| (EditorSide::Lhs, *row)),
+            // The unified view only shows unchanged lines once, as lines of the new version.
+            (DiffSide::Left, None) => layout
+                .rhs
+                .left
+                .get(&(buffer_id, line))
+                .or_else(|| {
+                    let buffer = loaded.buffer.read(cx).text_snapshot();
+                    let point = loaded
+                        .diff
+                        .read(cx)
+                        .snapshot(cx)
+                        .base_text_point_to_buffer_point(Point::new(line, 0), &buffer);
+                    layout.rhs.right.get(&(buffer_id, point.row))
+                })
+                .map(|row| (EditorSide::Rhs, *row)),
+        }
+    }
+
+    /// The row of the right editor aligned with a row of either editor, so that positions on
+    /// both sides of the split view can be compared.
+    fn aligned_rhs_row(
+        &self,
+        layout: &DiffLayout,
+        side: EditorSide,
+        row: u32,
+        cx: &App,
+    ) -> Option<u32> {
+        match side {
+            EditorSide::Rhs => Some(row),
+            EditorSide::Lhs => {
+                let &(buffer_id, _, line) = layout.lhs.as_ref()?.by_row.get(&row)?;
+                let loaded = self.file_for_buffer(buffer_id, cx)?;
+                let buffer = loaded.buffer.read(cx).text_snapshot();
+                let point = loaded
                     .diff
                     .read(cx)
                     .snapshot(cx)
-                    .base_text_point_to_buffer_point(Point::new(line, 0), &buffer_snapshot);
-                row_map.right.get(&(buffer_id, buffer_point.row)).copied()
-            }),
+                    .base_text_point_to_buffer_point(Point::new(line, 0), &buffer);
+                layout.rhs.right.get(&(buffer_id, point.row)).copied()
+            }
+        }
+    }
+
+    fn is_commentable(&self, loaded: &LoadedFile, side: DiffSide, line: u32, cx: &App) -> bool {
+        let displayed_buffer_id = match side {
+            DiffSide::Right => loaded.buffer.read(cx).remote_id(),
+            DiffSide::Left => loaded.diff.read(cx).base_text_buffer().read(cx).remote_id(),
+        };
+        rows_contain(&self.commentable_rows, displayed_buffer_id, line)
+    }
+
+    fn sync_split_layout(&mut self, cx: &mut Context<Self>) {
+        let lhs_editor = self.lhs_editor(cx);
+        let lhs_editor_id = lhs_editor.as_ref().map(|editor| editor.entity_id());
+        let configured_id = self
+            .configured_lhs_editor
+            .as_ref()
+            .map(|editor| editor.entity_id());
+        if lhs_editor_id == configured_id {
+            return;
+        }
+        self.configured_lhs_editor = lhs_editor.as_ref().map(|editor| editor.downgrade());
+        if let Some(lhs_editor) = &lhs_editor {
+            configure_review_gutter(
+                lhs_editor,
+                EditorSide::Lhs,
+                cx.weak_entity(),
+                self.commentable_rows.clone(),
+                cx,
+            );
+        }
+        self.relayout_blocks(cx);
+    }
+
+    /// Moves threads and drafts to the editor displaying their lines in the current layout.
+    fn relayout_blocks(&mut self, cx: &mut Context<Self>) {
+        let drafts = mem::take(&mut self.drafts);
+        let blocks: Vec<_> = self
+            .thread_blocks
+            .drain()
+            .map(|(_, block)| (block.editor, block.block_id))
+            .chain(
+                drafts
+                    .iter()
+                    .map(|draft| (draft.editor.clone(), draft.block_id)),
+            )
+            .collect();
+        remove_editor_blocks(blocks, cx);
+        self.sync_threads(cx);
+        for draft in drafts {
+            self.insert_draft_block(draft.view, cx);
         }
     }
 
@@ -552,38 +723,55 @@ impl PullRequestDiff {
         let Some(details) = self.pull_request.read(cx).details().cloned() else {
             return;
         };
-        let row_map = self.build_row_map(cx);
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let hide_resolved = self.hide_resolved;
-
-        let mut desired: HashMap<SharedString, (ReviewThread, u32)> = HashMap::default();
+        let layout = self.layout(cx);
+        let mut desired = Vec::new();
         for thread in &details.review_threads {
-            if hide_resolved && thread.is_resolved {
+            if self.hide_resolved && thread.is_resolved {
                 continue;
             }
-            if let Some(row) = self.row_for_thread(thread, &row_map, cx) {
-                desired.insert(thread.id.clone(), (thread.clone(), row));
+            // Outdated threads refer to an older version of the file, so like GitHub's file
+            // view they are only listed in the description.
+            let Some(line) = thread.line.and_then(|line| line.checked_sub(1)) else {
+                continue;
+            };
+            if let Some((side, row)) = self.place(&layout, &thread.path, thread.diff_side, line, cx)
+            {
+                desired.push((thread.clone(), side, row));
             }
         }
 
-        let mut removed = HashSet::default();
-        self.thread_blocks
-            .retain(|id, block| match desired.get(id) {
-                Some((_, row)) if *row == block.row => true,
-                _ => {
-                    removed.insert(block.block_id);
-                    false
-                }
+        let rhs_editor_id = self.rhs_editor(cx).entity_id();
+        let lhs_editor_id = self.lhs_editor(cx).map(|editor| editor.entity_id());
+        let editor_id = |side: EditorSide| match side {
+            EditorSide::Rhs => Some(rhs_editor_id),
+            EditorSide::Lhs => lhs_editor_id,
+        };
+        let mut removed = Vec::new();
+        self.thread_blocks.retain(|id, block| {
+            let keep = desired.iter().any(|(thread, side, row)| {
+                &thread.id == id
+                    && *side == block.side
+                    && *row == block.row
+                    && editor_id(*side) == Some(block.editor.entity_id())
             });
+            if !keep {
+                removed.push((block.editor.clone(), block.block_id));
+            }
+            keep
+        });
+        remove_editor_blocks(removed, cx);
 
-        let mut new_blocks = Vec::new();
-        for (id, (thread, row)) in desired {
-            if let Some(block) = self.thread_blocks.get(&id) {
+        for (thread, side, row) in desired {
+            if let Some(block) = self.thread_blocks.get(&thread.id) {
                 block
                     .view
                     .update(cx, |view, cx| view.set_thread(thread, cx));
                 continue;
             }
+            let Some(editor) = self.side_editor(side, cx) else {
+                continue;
+            };
+            let id = thread.id.clone();
             let view = cx.new(|cx| {
                 ThreadView::new(
                     thread,
@@ -593,30 +781,16 @@ impl PullRequestDiff {
                     cx,
                 )
             });
-            let anchor =
-                snapshot.anchor_after(Point::new(row, snapshot.line_len(MultiBufferRow(row))));
-            new_blocks.push((id, row, view, anchor));
-        }
-
-        self.editor.update(cx, |editor, cx| {
-            editor.remove_blocks(removed, None, cx);
-        });
-        if new_blocks.is_empty() {
-            return;
-        }
-        let properties: Vec<_> = new_blocks
-            .iter()
-            .map(|(_, _, view, anchor)| thread_block_properties(*anchor, view.clone()))
-            .collect();
-        let block_ids = self
-            .editor
-            .update(cx, |editor, cx| editor.insert_blocks(properties, None, cx));
-        for ((id, row, view, _), block_id) in new_blocks.into_iter().zip(block_ids) {
+            let Some(block_id) = insert_block_below_row(&editor, row, view.clone(), cx) else {
+                continue;
+            };
             self.thread_blocks.insert(
                 id,
                 ThreadBlock {
                     block_id,
+                    editor: editor.downgrade(),
                     view,
+                    side,
                     row,
                 },
             );
@@ -625,6 +799,7 @@ impl PullRequestDiff {
 
     pub(crate) fn start_draft(
         &mut self,
+        side: EditorSide,
         range: Range<Anchor>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -632,43 +807,37 @@ impl PullRequestDiff {
         if self.pull_request.read(cx).details().is_none() {
             return;
         }
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let Some(editor) = self.side_editor(side, cx) else {
+            return;
+        };
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
         let start_row = range.start.to_point(&snapshot).row;
         let end_row = range.end.to_point(&snapshot).row;
-        let row_map = self.build_row_map(cx);
+        let row_map = self.row_map(side, cx);
         let Some(&(buffer_id, end_side, end_line)) = row_map.by_row.get(&end_row) else {
             return;
         };
-        let start = (start_row..=end_row)
-            .filter_map(|row| row_map.by_row.get(&row))
-            .find(|(id, _, _)| *id == buffer_id)
-            .copied();
         let Some(loaded) = self.file_for_buffer(buffer_id, cx) else {
             return;
         };
-        let path = loaded.file.path.to_string();
-        let (start_side, start_line) = match start {
-            Some((_, side, line)) => (side, line),
-            None => (end_side, end_line),
-        };
+        if !self.is_commentable(loaded, end_side, end_line, cx) {
+            return;
+        }
+        let (start_side, start_line) = (start_row..=end_row)
+            .filter_map(|row| row_map.by_row.get(&row))
+            .find(|(id, side, line)| {
+                *id == buffer_id && self.is_commentable(loaded, *side, *line, cx)
+            })
+            .map(|(_, side, line)| (*side, *line))
+            .unwrap_or((end_side, end_line));
         let target = NewReviewThread {
-            path,
+            path: loaded.file.path.to_string(),
             body: String::new(),
             line: end_line + 1,
             side: end_side,
             start_line: Some(start_line + 1),
             start_side: Some(start_side),
         };
-        let anchor = snapshot.anchor_after(Point::new(
-            end_row,
-            snapshot.line_len(MultiBufferRow(end_row)),
-        ));
-        let diff_view = cx.weak_entity();
-        let on_close: Rc<dyn Fn(&Entity<DraftView>, &mut App)> = Rc::new(move |draft, cx| {
-            diff_view
-                .update(cx, |diff_view, cx| diff_view.remove_draft(draft, cx))
-                .log_err();
-        });
         let suggestion =
             (start_side == DiffSide::Right && end_side == DiffSide::Right).then(|| {
                 let buffer = loaded.buffer.read(cx).snapshot();
@@ -677,29 +846,54 @@ impl PullRequestDiff {
                     .text_for_range(Point::new(start_line.min(end_line), 0)..end)
                     .collect::<String>()
             });
+        let diff_view = cx.weak_entity();
+        let on_close: Rc<dyn Fn(&Entity<DraftView>, &mut App)> = Rc::new(move |draft, cx| {
+            diff_view
+                .update(cx, |diff_view, cx| diff_view.remove_draft(draft, cx))
+                .log_err();
+        });
+        let pull_request = self.pull_request.clone();
         let workspace = self.workspace.clone();
         let view = cx.new(|cx| {
             DraftView::new(
                 target,
                 suggestion,
-                self.pull_request.clone(),
+                pull_request,
                 workspace,
                 on_close,
                 window,
                 cx,
             )
         });
-        let block_ids = self.editor.update(cx, |editor, cx| {
-            editor.insert_blocks([thread_block_properties(anchor, view.clone())], None, cx)
-        });
-        if let Some(block_id) = block_ids.into_iter().next() {
-            self.drafts.push(DraftBlock {
-                block_id,
-                view: view.clone(),
-            });
+        if self.insert_draft_block(view.clone(), cx) {
+            let focus_handle = view.read(cx).editor.focus_handle(cx);
+            window.focus(&focus_handle, cx);
         }
-        let focus_handle = view.read(cx).editor.focus_handle(cx);
-        window.focus(&focus_handle, cx);
+    }
+
+    fn insert_draft_block(&mut self, view: Entity<DraftView>, cx: &mut Context<Self>) -> bool {
+        let target = &view.read(cx).target;
+        let (path, side, line) = (
+            target.path.clone(),
+            target.side,
+            target.line.saturating_sub(1),
+        );
+        let layout = self.layout(cx);
+        let Some((editor_side, row)) = self.place(&layout, &path, side, line, cx) else {
+            return false;
+        };
+        let Some(editor) = self.side_editor(editor_side, cx) else {
+            return false;
+        };
+        let Some(block_id) = insert_block_below_row(&editor, row, view.clone(), cx) else {
+            return false;
+        };
+        self.drafts.push(DraftBlock {
+            block_id,
+            editor: editor.downgrade(),
+            view,
+        });
+        true
     }
 
     pub(crate) fn go_to_thread(
@@ -708,42 +902,56 @@ impl PullRequestDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rows: Vec<u32> = self.thread_blocks.values().map(|block| block.row).collect();
-        rows.sort_unstable();
-        rows.dedup();
-        if rows.is_empty() {
-            return;
-        }
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let cursor_row = self
-            .editor
-            .read(cx)
-            .selections
-            .newest_anchor()
-            .head()
-            .to_point(&snapshot)
-            .row;
-        let target = if forward {
-            rows.iter().find(|row| **row > cursor_row).or(rows.first())
+        let layout = self.layout(cx);
+        let mut targets: Vec<(u32, EditorSide, u32)> = self
+            .thread_blocks
+            .values()
+            .filter_map(|block| {
+                let aligned_row = self.aligned_rhs_row(&layout, block.side, block.row, cx)?;
+                Some((aligned_row, block.side, block.row))
+            })
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+
+        let focused_editor_id = self.splittable.read(cx).focused_editor().entity_id();
+        let cursor_side = if self
+            .lhs_editor(cx)
+            .is_some_and(|editor| editor.entity_id() == focused_editor_id)
+        {
+            EditorSide::Lhs
         } else {
-            rows.iter()
-                .rev()
-                .find(|row| **row < cursor_row)
-                .or(rows.last())
+            EditorSide::Rhs
         };
-        let Some(&row) = target else {
+        let cursor = self.side_editor(cursor_side, cx).and_then(|editor| {
+            let editor = editor.read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let row = editor
+                .selections
+                .newest_anchor()
+                .head()
+                .to_point(&snapshot)
+                .row;
+            let aligned_row = self.aligned_rhs_row(&layout, cursor_side, row, cx)?;
+            Some((aligned_row, cursor_side, row))
+        });
+        let target = match cursor {
+            Some(cursor) if forward => targets
+                .iter()
+                .find(|target| **target > cursor)
+                .or(targets.first()),
+            Some(cursor) => targets
+                .iter()
+                .rev()
+                .find(|target| **target < cursor)
+                .or(targets.last()),
+            None if forward => targets.first(),
+            None => targets.last(),
+        };
+        let Some(&(_, side, row)) = target else {
             return;
         };
-        let anchor = snapshot.anchor_before(Point::new(row, 0));
-        self.editor.update(cx, |editor, cx| {
-            editor.change_selections(
-                SelectionEffects::scroll(editor::scroll::Autoscroll::top_relative(4.)),
-                window,
-                cx,
-                |selections| selections.select_anchor_ranges([anchor..anchor]),
-            );
-        });
-        window.focus(&self.editor.focus_handle(cx), cx);
+        self.select_row(side, row, Autoscroll::top_relative(4.), window, cx);
     }
 
     /// The number of review threads displayed inline.
@@ -762,43 +970,33 @@ impl PullRequestDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(buffer_id) = self
-            .files
-            .iter()
-            .find(|loaded| loaded.file.path.as_ref() == path)
-            .map(|loaded| loaded.buffer.read(cx).remote_id())
-        else {
-            return;
-        };
-        let row_map = self.build_row_map(cx);
-        let rows = match side {
-            DiffSide::Left => &row_map.left,
-            DiffSide::Right => &row_map.right,
-        };
-        let Some(row) = line
+        let layout = self.layout(cx);
+        let Some((editor_side, row)) = line
             .checked_sub(1)
-            .and_then(|line| rows.get(&(buffer_id, line)))
+            .and_then(|line| self.place(&layout, path, side, line, cx))
         else {
             return;
         };
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
-        let start = snapshot.anchor_after(Point::new(*row, 0));
-        let end = snapshot.anchor_before(Point::new(*row, snapshot.line_len(MultiBufferRow(*row))));
-        self.start_draft(start..end, window, cx);
+        let Some(editor) = self.side_editor(editor_side, cx) else {
+            return;
+        };
+        let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+        let start = snapshot.anchor_after(Point::new(row, 0));
+        let end = snapshot.anchor_before(Point::new(row, snapshot.line_len(MultiBufferRow(row))));
+        self.start_draft(editor_side, start..end, window, cx);
     }
 
     fn remove_draft(&mut self, view: &Entity<DraftView>, cx: &mut Context<Self>) {
-        let mut removed = HashSet::default();
+        let mut removed = Vec::new();
         self.drafts.retain(|draft| {
             if &draft.view == view {
-                removed.insert(draft.block_id);
+                removed.push((draft.editor.clone(), draft.block_id));
                 false
             } else {
                 true
             }
         });
-        self.editor
-            .update(cx, |editor, cx| editor.remove_blocks(removed, None, cx));
+        remove_editor_blocks(removed, cx);
     }
 
     fn set_hide_resolved(&mut self, hide: bool, cx: &mut Context<Self>) {
@@ -922,7 +1120,7 @@ impl PullRequestDiff {
                                         .find(|loaded| loaded.file.path == toggle_path)
                                         .map(|loaded| loaded.buffer.read(cx).remote_id())
                                 {
-                                    this.editor
+                                    this.rhs_editor(cx)
                                         .update(cx, |editor, cx| editor.fold_buffer(buffer_id, cx));
                                 }
                             })
@@ -1053,6 +1251,7 @@ impl PullRequestDiff {
                         )
                     })
                     .child(div().flex_1())
+                    .child(DiffStyleControls::new(self.splittable.clone()))
                     .child(
                         Checkbox::new("hide-resolved", ToggleState::from(self.hide_resolved))
                             .label("Hide Resolved")
@@ -1231,6 +1430,114 @@ pub(crate) fn thread_block_properties(
                 .into_any_element()
         }),
         priority: 0,
+    }
+}
+
+fn configure_review_gutter(
+    editor: &Entity<Editor>,
+    side: EditorSide,
+    diff_view: WeakEntity<PullRequestDiff>,
+    commentable_rows: CommentableRows,
+    cx: &mut App,
+) {
+    editor.update(cx, |editor, cx| {
+        editor.set_diff_review_handler(
+            Some(Rc::new(move |range, window, cx| {
+                diff_view
+                    .update(cx, |this, cx| this.start_draft(side, range, window, cx))
+                    .log_err();
+            })),
+            cx,
+        );
+        editor.set_diff_review_row_filter(
+            Some(Rc::new(move |row_info: &RowInfo, _: &App| {
+                match (row_info.buffer_id, row_info.buffer_row) {
+                    (Some(buffer_id), Some(row)) => rows_contain(&commentable_rows, buffer_id, row),
+                    _ => false,
+                }
+            })),
+            cx,
+        );
+    });
+}
+
+fn rows_contain(rows: &CommentableRows, buffer_id: language::BufferId, row: u32) -> bool {
+    rows.borrow()
+        .get(&buffer_id)
+        .is_some_and(|ranges| ranges.iter().any(|range| range.contains(&row)))
+}
+
+/// Computes the rows of a file's new and old versions that GitHub accepts comments on.
+pub(crate) fn commentable_rows_for(
+    buffer: &Entity<Buffer>,
+    diff: &Entity<BufferDiff>,
+    cx: &App,
+) -> [(language::BufferId, Vec<Range<u32>>); 2] {
+    let buffer = buffer.read(cx).text_snapshot();
+    let diff = diff.read(cx).snapshot(cx);
+    let base = diff.base_text();
+    let with_context = |range: Range<Point>, max_row: u32| {
+        let end_row = if range.end.column > 0 {
+            range.end.row + 1
+        } else {
+            range.end.row
+        };
+        range.start.row.saturating_sub(DIFF_CONTEXT_LINES)
+            ..(end_row + DIFF_CONTEXT_LINES).min(max_row + 1)
+    };
+    let mut new_rows = Vec::new();
+    let mut old_rows = Vec::new();
+    for hunk in diff.hunks(&buffer) {
+        new_rows.push(with_context(hunk.range.clone(), buffer.max_point().row));
+        let old_range = base.offset_to_point(hunk.diff_base_byte_range.start)
+            ..base.offset_to_point(hunk.diff_base_byte_range.end);
+        old_rows.push(with_context(old_range, base.max_point().row));
+    }
+    [(buffer.remote_id(), new_rows), (base.remote_id(), old_rows)]
+}
+
+fn path_key(path: &str) -> PathKey {
+    PathKey::with_sort_prefix(
+        FILE_SORT_PREFIX,
+        RelPath::from_unix_str(path)
+            .map(|path| path.into_arc())
+            .unwrap_or_else(|_| RelPath::empty_arc()),
+    )
+}
+
+fn insert_block_below_row(
+    editor: &Entity<Editor>,
+    row: u32,
+    view: impl Into<gpui::AnyView>,
+    cx: &mut App,
+) -> Option<CustomBlockId> {
+    editor.update(cx, |editor, cx| {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let anchor = snapshot.anchor_after(Point::new(row, snapshot.line_len(MultiBufferRow(row))));
+        editor
+            .insert_blocks([thread_block_properties(anchor, view)], None, cx)
+            .into_iter()
+            .next()
+    })
+}
+
+fn remove_editor_blocks(
+    blocks: impl IntoIterator<Item = (WeakEntity<Editor>, CustomBlockId)>,
+    cx: &mut App,
+) {
+    let mut by_editor: HashMap<EntityId, (WeakEntity<Editor>, HashSet<CustomBlockId>)> =
+        HashMap::default();
+    for (editor, block_id) in blocks {
+        by_editor
+            .entry(editor.entity_id())
+            .or_insert_with(|| (editor, HashSet::default()))
+            .1
+            .insert(block_id);
+    }
+    for (editor, block_ids) in by_editor.into_values() {
+        if let Some(editor) = editor.upgrade() {
+            editor.update(cx, |editor, cx| editor.remove_blocks(block_ids, None, cx));
+        }
     }
 }
 
@@ -1807,8 +2114,9 @@ impl Render for ThreadView {
                         .map(|this| match self.reply_editor.clone() {
                             Some(editor) => this.child(render_comment_editor(&editor, cx)).child(
                                 h_flex()
+                                    .flex_wrap()
+                                    .justify_end()
                                     .gap_1()
-                                    .child(div().flex_1())
                                     .child(
                                         Button::new("cancel-reply", "Cancel")
                                             .style(ButtonStyle::Subtle)
@@ -2001,6 +2309,8 @@ impl Render for DraftView {
             .child(render_comment_editor(&self.editor, cx))
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .items_start()
                     .gap_1()
                     .when(self.suggestion.is_some(), |this| {
                         this.child(
@@ -2015,41 +2325,47 @@ impl Render for DraftView {
                                 })),
                         )
                     })
-                    .child(div().flex_1())
                     .child(
-                        Button::new("cancel-draft", "Cancel")
-                            .style(ButtonStyle::Subtle)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
-                    )
-                    .map(|this| {
-                        if has_pending_review {
-                            this.child(
-                                Button::new("add-review-comment", "Add Review Comment")
-                                    .style(ButtonStyle::Filled)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit(true, window, cx)
-                                    })),
-                            )
-                        } else {
-                            this.child(
-                                Button::new("add-single-comment", "Add Single Comment")
-                                    .style(ButtonStyle::Outlined)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit(false, window, cx)
-                                    })),
-                            )
+                        h_flex()
+                            .flex_1()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_1()
                             .child(
-                                Button::new("start-review", "Start a Review")
-                                    .style(ButtonStyle::Filled)
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit(true, window, cx)
-                                    })),
+                                Button::new("cancel-draft", "Cancel")
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                             )
-                        }
-                    }),
+                            .map(|this| {
+                                if has_pending_review {
+                                    this.child(
+                                        Button::new("add-review-comment", "Add Review Comment")
+                                            .style(ButtonStyle::Filled)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit(true, window, cx)
+                                            })),
+                                    )
+                                } else {
+                                    this.child(
+                                        Button::new("add-single-comment", "Add Single Comment")
+                                            .style(ButtonStyle::Outlined)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit(false, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("start-review", "Start a Review")
+                                            .style(ButtonStyle::Filled)
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit(true, window, cx)
+                                            })),
+                                    )
+                                }
+                            }),
+                    ),
             )
     }
 }
@@ -2098,7 +2414,7 @@ impl Render for PullRequestDiff {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.editor.clone())
+                    .child(self.splittable.clone())
                     .into_any_element()
             })
     }
@@ -2143,27 +2459,24 @@ impl Item for PullRequestDiff {
     }
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.deactivated(window, cx));
+        self.splittable.deactivated(window, cx);
     }
 
     fn act_as_type<'a>(
         &'a self,
         type_id: TypeId,
         self_handle: &'a Entity<Self>,
-        _: &'a App,
+        cx: &'a App,
     ) -> Option<gpui::AnyEntity> {
         if type_id == TypeId::of::<Self>() {
             Some(self_handle.clone().into())
-        } else if type_id == TypeId::of::<Editor>() {
-            Some(self.editor.clone().into())
         } else {
-            None
+            self.splittable.act_as_type(type_id, cx)
         }
     }
 
     fn as_searchable(&self, _: &Entity<Self>, _: &App) -> Option<Box<dyn SearchableItemHandle>> {
-        Some(Box::new(self.editor.clone()))
+        Some(Box::new(self.splittable.clone()))
     }
 
     fn set_nav_history(
@@ -2172,7 +2485,7 @@ impl Item for PullRequestDiff {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor.update(cx, |editor, _| {
+        self.rhs_editor(cx).update(cx, |editor, _| {
             editor.set_nav_history(Some(nav_history));
         });
     }
@@ -2183,7 +2496,7 @@ impl Item for PullRequestDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.editor
+        self.rhs_editor(cx)
             .update(cx, |editor, cx| editor.navigate(data, window, cx))
     }
 }
