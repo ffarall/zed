@@ -698,47 +698,78 @@ impl PullRequest {
         viewed: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.set_files_viewed(vec![path], viewed, cx)
+    }
+
+    /// Marks files as viewed or not viewed, updating local state immediately and restoring
+    /// the state of the files that fail to update.
+    pub fn set_files_viewed(
+        &mut self,
+        paths: Vec<SharedString>,
+        viewed: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let id = match self.pull_request_id() {
             Ok(id) => id,
             Err(error) => return Task::ready(Err(error)),
         };
-        let previous_state = self.files.as_mut().and_then(|files| {
-            let file = files.iter_mut().find(|file| file.path == path)?;
-            let previous = file.viewed_state;
-            file.viewed_state = if viewed {
-                ViewedState::Viewed
-            } else {
-                ViewedState::Unviewed
-            };
-            Some(previous)
-        });
+        let new_state = if viewed {
+            ViewedState::Viewed
+        } else {
+            ViewedState::Unviewed
+        };
+        let mut previous_states = Vec::new();
+        if let Some(files) = self.files.as_mut() {
+            for file in files.iter_mut().filter(|file| paths.contains(&file.path)) {
+                previous_states.push((file.path.clone(), file.viewed_state));
+                file.viewed_state = new_state;
+            }
+        }
         cx.emit(PullRequestEvent::FilesChanged);
         cx.notify();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn({
-                    let path = path.clone();
-                    async move { client.set_file_viewed(&id, &path, viewed).await }
+            let failures = cx
+                .background_spawn(async move {
+                    let mut failures = Vec::new();
+                    // GitHub limits concurrent mutations, so the files are updated one at a time.
+                    for path in paths {
+                        if let Err(error) = client.set_file_viewed(&id, &path, viewed).await {
+                            failures.push((path, error));
+                        }
+                    }
+                    failures
                 })
                 .await;
-            if result.is_err()
-                && let Some(previous_state) = previous_state
-            {
-                this.update(cx, |this, cx| {
-                    if let Some(file) = this
-                        .files
-                        .as_mut()
-                        .and_then(|files| files.iter_mut().find(|file| file.path == path))
-                    {
-                        file.viewed_state = previous_state;
-                    }
-                    cx.emit(PullRequestEvent::FilesChanged);
-                    cx.notify();
-                })
-                .log_err();
+            if failures.is_empty() {
+                return Ok(());
             }
-            result
+            this.update(cx, |this, cx| {
+                if let Some(files) = this.files.as_mut() {
+                    for (path, previous_state) in &previous_states {
+                        if failures.iter().any(|(failed_path, _)| failed_path == path)
+                            && let Some(file) = files.iter_mut().find(|file| &file.path == path)
+                        {
+                            file.viewed_state = *previous_state;
+                        }
+                    }
+                }
+                cx.emit(PullRequestEvent::FilesChanged);
+                cx.notify();
+            })
+            .log_err();
+            let failure_count = failures.len();
+            let state = if viewed { "viewed" } else { "not viewed" };
+            let mut failures = failures.into_iter();
+            match failures.next() {
+                Some((path, error)) if failure_count == 1 => {
+                    Err(error.context(format!("failed to mark {path} as {state}")))
+                }
+                Some((_, error)) => {
+                    Err(error.context(format!("failed to mark {failure_count} files as {state}")))
+                }
+                None => Ok(()),
+            }
         })
     }
 }

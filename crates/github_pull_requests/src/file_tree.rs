@@ -64,6 +64,12 @@ pub(crate) fn file_order(paths: &[&str], tree_view: bool) -> Vec<usize> {
         .collect()
 }
 
+/// Whether a file is somewhere inside a folder, as listed by [`file_list_entries`].
+pub(crate) fn is_in_directory(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn flatten(
     node: &DirectoryNode,
     parent_path: &str,
@@ -188,6 +194,20 @@ mod tests {
                 "README.md",
             ]
         );
+    }
+
+    #[test]
+    fn test_is_in_directory() {
+        assert!(is_in_directory(
+            "crates/editor/src/editor.rs",
+            "crates/editor"
+        ));
+        assert!(is_in_directory("crates/editor/Cargo.toml", "crates/editor"));
+        assert!(!is_in_directory(
+            "crates/editor_extensions/lib.rs",
+            "crates/editor"
+        ));
+        assert!(!is_in_directory("crates/editor", "crates/editor"));
     }
 
     #[test]
