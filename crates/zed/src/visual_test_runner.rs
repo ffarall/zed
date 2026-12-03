@@ -39,6 +39,9 @@
 //!     `GITHUB_TOKEN` or the GitHub CLI's token). Only screenshots are saved; no baselines
 //!     are compared because the UI shows relative timestamps.
 //!   VISUAL_TEST_PULL_REQUEST - The `zed-industries/zed` pull request shown by `pull_requests_live`
+//!
+//!   `VISUAL_TEST_ONLY=git` renders the git panel's file tree and a file's diff against a
+//!   repository with uncommitted changes. Only screenshots are saved.
 
 // Stub main for non-macOS platforms
 #[cfg(not(target_os = "macos"))]
@@ -405,6 +408,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         }
         Ok("pull_requests_live") => {
             return run_live_pull_requests_visual_tests(app_state.clone(), &mut cx);
+        }
+        Ok("git") => {
+            return run_git_visual_tests(app_state.clone(), &mut cx, update_baseline).map(|_| ());
         }
         _ => {}
     }
@@ -3614,6 +3620,195 @@ fn run_sidebar_duplicate_project_names_visual_tests(
     } else {
         Ok(TestResult::Passed)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_git_visual_tests(
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+    update_baseline: bool,
+) -> Result<TestResult> {
+    use git_ui::{
+        git_panel::GitPanel,
+        solo_diff_view::{SoloDiffGitToolbar, SoloDiffStyleToolbar},
+    };
+    use gpui::BorrowAppContext as _;
+
+    let temp_dir = tempfile::tempdir()?;
+    let temp_path = temp_dir.keep();
+    let project_path = temp_path.canonicalize()?.join("app");
+    std::fs::create_dir_all(project_path.join("src/server"))?;
+    std::fs::create_dir_all(project_path.join("docs"))?;
+    let server_head = (1..=40)
+        .map(|line| format!("fn step_{line}() -> u32 {{\n    {line}\n}}\n"))
+        .collect::<String>();
+    std::fs::write(project_path.join("src/server/routes.rs"), &server_head)?;
+    std::fs::write(
+        project_path.join("src/server/config.rs"),
+        "pub const PORT: u16 = 80;\n",
+    )?;
+    std::fs::write(project_path.join("src/lib.rs"), "pub mod server;\n")?;
+    std::fs::write(project_path.join("docs/setup.md"), "# Setup\n")?;
+    std::fs::write(project_path.join("README.md"), "# App\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@test.com"],
+        &["config", "user.name", "Test User"],
+        &["add", "."],
+        &["commit", "-q", "-m", "Add server"],
+    ] {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project_path)
+            .output()?;
+    }
+    std::fs::write(
+        project_path.join("src/server/routes.rs"),
+        server_head
+            .replace("    4\n", "    4 * 2\n")
+            .replace("fn step_20() -> u32 {\n    20\n}\n", "")
+            .replace("    31\n", "    31 + 1\n"),
+    )?;
+    std::fs::write(
+        project_path.join("src/server/config.rs"),
+        "pub const PORT: u16 = 8080;\n",
+    )?;
+    std::fs::write(
+        project_path.join("src/server/tls.rs"),
+        "pub const CERT: &str = \"\";\n",
+    )?;
+    std::fs::write(
+        project_path.join("docs/setup.md"),
+        "# Setup\n\nRun the server.\n",
+    )?;
+
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.git_panel.get_or_insert_default().tree_view = Some(true);
+            });
+        });
+    });
+
+    let project = cx.update(|cx| {
+        project::Project::local(
+            app_state.client.clone(),
+            app_state.node_runtime.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            None,
+            project::LocalProjectFlags {
+                init_worktree_trust: false,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let add_worktree_task = project.update(cx, |project, cx| {
+        project.find_or_create_worktree(&project_path, true, cx)
+    });
+    cx.background_executor.allow_parking();
+    let (worktree, _) = cx.foreground_executor.block_test(add_worktree_task)?;
+    cx.background_executor.forbid_parking();
+    let worktree_id = cx.update(|cx| worktree.read(cx).id());
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(1440.0), px(900.0)),
+    };
+    let workspace_window: WindowHandle<Workspace> = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        Workspace::new(None, project.clone(), app_state.clone(), window, cx)
+                    })
+                },
+            )
+        })
+        .context("Failed to open git test window")?;
+    cx.run_until_parked();
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        workspace.active_pane().update(cx, |pane, cx| {
+            pane.toolbar().update(cx, |toolbar, cx| {
+                toolbar.add_item(cx.new(SoloDiffStyleToolbar::new), window, cx);
+                toolbar.add_item(cx.new(|_| breadcrumbs::Breadcrumbs::new()), window, cx);
+                toolbar.add_item(cx.new(SoloDiffGitToolbar::new), window, cx);
+            });
+        });
+    })?;
+    let (weak_workspace, async_window_cx) = workspace_window
+        .update(cx, |workspace, window, cx| {
+            (workspace.weak_handle(), window.to_async(cx))
+        })?;
+    cx.background_executor.allow_parking();
+    let panel = cx
+        .foreground_executor
+        .block_test(GitPanel::load(weak_workspace, async_window_cx))?;
+    cx.background_executor.forbid_parking();
+    workspace_window.update(cx, |workspace, window, cx| {
+        workspace.add_panel(panel, window, cx);
+        workspace.open_panel::<GitPanel>(window, cx);
+    })?;
+
+    let routes = project::ProjectPath {
+        worktree_id,
+        path: util::rel_path::rel_path("src/server/routes.rs").into(),
+    };
+    let open_file_task = workspace_window.update(cx, |workspace, window, cx| {
+        workspace.open_path(routes.clone(), None, true, window, cx)
+    })?;
+    cx.background_executor.allow_parking();
+    cx.foreground_executor.block_test(open_file_task)?;
+    cx.background_executor.forbid_parking();
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    let mut results = vec![run_visual_test(
+        "git_panel_tree",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    )];
+
+    workspace_window.update(cx, |workspace, window, cx| {
+        let pane = workspace.active_pane().downgrade();
+        let workspace = cx.entity();
+        window.defer(cx, move |window, cx| {
+            git_ui::open_uncommitted_changes(&workspace, &routes, pane, window, cx);
+        });
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "git_file_diff",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    let mut updated = None;
+    for result in results {
+        if let TestResult::BaselineUpdated(path) = result? {
+            updated = Some(path);
+        }
+    }
+    Ok(updated.map_or(TestResult::Passed, TestResult::BaselineUpdated))
 }
 
 #[cfg(target_os = "macos")]
