@@ -11,12 +11,13 @@ use editor::actions::{
 use editor::code_context_menus::{CodeContextMenu, ContextMenuOrigin};
 use editor::{Editor, EditorSettings};
 use gpui::{
-    Action, Anchor, AnchoredPositionMode, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription,
-    WeakEntity, Window, anchored, deferred, point,
+    Action, Anchor, AnchoredPositionMode, AnyElement, ClickEvent, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, ParentElement, Render, Styled,
+    Subscription, WeakEntity, Window, anchored, deferred, point,
 };
 use project::{
-    DisableAiSettings,
+    DisableAiSettings, Project,
+    git_store::{GitStoreEvent, RepositoryEvent},
     project_settings::{DiagnosticSeverity, ProjectSettings},
 };
 use search::{BufferSearchBar, buffer_search};
@@ -37,6 +38,8 @@ const MAX_CODE_ACTION_MENU_LINES: u32 = 16;
 pub struct QuickActionBar {
     _inlay_hints_enabled_subscription: Option<Subscription>,
     _ai_settings_subscription: Subscription,
+    _git_store_subscription: Subscription,
+    project: Entity<Project>,
     active_item: Option<Box<dyn ItemHandle>>,
     buffer_search_bar: Entity<BufferSearchBar>,
     show: bool,
@@ -65,9 +68,25 @@ impl QuickActionBar {
             }
         });
 
+        // The "Open Changes" button shows while the file has uncommitted changes.
+        let project = workspace.project().clone();
+        let git_store = project.read(cx).git_store().clone();
+        let git_store_subscription = cx.subscribe(&git_store, |_, _, event, cx| {
+            if matches!(
+                event,
+                GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, _)
+                    | GitStoreEvent::RepositoryAdded
+                    | GitStoreEvent::RepositoryRemoved(_)
+            ) {
+                cx.notify();
+            }
+        });
+
         let mut this = Self {
             _inlay_hints_enabled_subscription: None,
             _ai_settings_subscription: ai_settings_subscription,
+            _git_store_subscription: git_store_subscription,
+            project,
             active_item: None,
             buffer_search_bar,
             show: true,
@@ -95,6 +114,47 @@ impl QuickActionBar {
                 self.get_toolbar_item_location(),
             ));
         }
+    }
+
+    fn render_open_changes_button(&self, cx: &App) -> Option<AnyElement> {
+        let editor = self.active_editor()?;
+        if editor.buffer_kind(cx) != ItemBufferKind::Singleton {
+            return None;
+        }
+        let project_path = self.active_item.as_ref()?.project_path(cx)?;
+        if !git_ui::has_uncommitted_changes(self.project.read(cx), &project_path, cx) {
+            return None;
+        }
+        let focus_handle = editor.focus_handle(cx);
+        let workspace = self.workspace.clone();
+        Some(
+            IconButton::new("open-uncommitted-changes", IconName::Diff)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .tooltip(Tooltip::for_action_title_in(
+                    "Open Changes",
+                    &git::OpenFileDiff,
+                    &focus_handle,
+                ))
+                .on_click(move |_, window, cx| {
+                    let Some(workspace) = workspace.upgrade() else {
+                        return;
+                    };
+                    // The button belongs to this editor's pane, which isn't necessarily the
+                    // active one.
+                    let Some(pane) = workspace.read(cx).pane_for(&editor) else {
+                        return;
+                    };
+                    git_ui::open_uncommitted_changes(
+                        &workspace,
+                        &project_path,
+                        pane.downgrade(),
+                        window,
+                        cx,
+                    );
+                })
+                .into_any_element(),
+        )
     }
 
     fn get_toolbar_item_location(&self) -> ToolbarItemLocation {
@@ -707,6 +767,7 @@ impl Render for QuickActionBar {
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
             .children(self.render_repl_menu(cx))
+            .children(self.render_open_changes_button(cx))
             .children(self.render_preview_button(cx))
             .children(search_button)
             .when(

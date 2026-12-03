@@ -36,9 +36,9 @@ use std::{
 use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
 use util::paths::{PathExt as _, PathStyle};
 use workspace::{
-    Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
+    Item, ItemHandle, ItemNavHistory, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, TabContentParams},
     notifications::NotifyTaskExt,
     searchable::SearchableItemHandle,
 };
@@ -52,15 +52,20 @@ pub struct SoloDiffView {
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
-    _settings_subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SoloDiffView {
+    /// Opens the file's diff, or focuses it if it is already open. A new diff opens in `pane`,
+    /// or the active pane without one. With `allow_preview`, a new diff replaces the pane's
+    /// preview tab; otherwise the diff is kept open as a regular tab.
     pub fn open_or_focus(
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         diff_base: DiffBase,
         workspace: WeakEntity<Workspace>,
+        pane: Option<WeakEntity<Pane>>,
+        allow_preview: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -68,18 +73,17 @@ impl SoloDiffView {
             return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
         };
 
-        let existing = workspace_entity
-            .read(cx)
-            .items_of_type::<SoloDiffView>(cx)
-            .find(|item| {
-                item.read(cx)
-                    .matches(&repository, &entry.repo_path, &diff_base, cx)
-            });
-        if let Some(existing) = existing {
-            workspace_entity.update(cx, |workspace, cx| {
-                workspace.activate_item(&existing, true, true, window, cx);
-            });
-            existing.focus_handle(cx).focus(window, cx);
+        if let Some(existing) = workspace_entity.update(cx, |workspace, cx| {
+            Self::focus_existing(
+                workspace,
+                &repository,
+                &entry.repo_path,
+                &diff_base,
+                allow_preview,
+                window,
+                cx,
+            )
+        }) {
             return Task::ready(Ok(existing));
         }
 
@@ -105,6 +109,19 @@ impl SoloDiffView {
                 Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await?;
 
             workspace_entity.update_in(cx, |workspace, window, cx| {
+                // A double click starts a second load before the first one has added its
+                // diff, so the slower load reuses that diff instead of opening a duplicate.
+                if let Some(existing) = Self::focus_existing(
+                    workspace,
+                    &repository,
+                    &repo_path,
+                    &diff_base,
+                    allow_preview,
+                    window,
+                    cx,
+                ) {
+                    return existing;
+                }
                 let workspace_handle = cx.entity();
                 let view = cx.new(|cx| {
                     Self::new(
@@ -119,10 +136,51 @@ impl SoloDiffView {
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                let pane = pane
+                    .and_then(|pane| pane.upgrade())
+                    .unwrap_or_else(|| workspace.active_pane().clone());
+                let destination_index = allow_preview
+                    .then(|| {
+                        pane.update(cx, |pane, cx| {
+                            pane.replace_preview_item_id(view.entity_id(), window, cx)
+                        })
+                    })
+                    .flatten();
+                workspace.add_item(
+                    pane,
+                    Box::new(view.clone()),
+                    destination_index,
+                    true,
+                    true,
+                    window,
+                    cx,
+                );
                 view
             })
         })
+    }
+
+    fn focus_existing(
+        workspace: &mut Workspace,
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        diff_base: &DiffBase,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Self>> {
+        let existing = workspace
+            .items_of_type::<SoloDiffView>(cx)
+            .find(|item| item.read(cx).matches(repository, repo_path, diff_base, cx))?;
+        if !allow_preview && let Some(pane) = workspace.pane_for(&existing) {
+            pane.update(cx, |pane, cx| {
+                pane.unpreview_item_if_preview(existing.entity_id());
+                cx.notify();
+            });
+        }
+        workspace.activate_item(&existing, true, true, window, cx);
+        existing.focus_handle(cx).focus(window, cx);
+        Some(existing)
     }
 
     async fn buffer_diff_for_diff_base(
@@ -237,6 +295,14 @@ impl SoloDiffView {
                 }
             });
 
+        // Edits made in a preview tab keep it open, so that opening another diff doesn't close
+        // the tab with unsaved changes.
+        let editor_subscription = cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            if event == &EditorEvent::BufferEdited {
+                cx.emit(event.clone());
+            }
+        });
+
         Self {
             repository,
             repository_id,
@@ -246,7 +312,7 @@ impl SoloDiffView {
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
-            _settings_subscription: settings_subscription,
+            _subscriptions: vec![settings_subscription, editor_subscription],
         }
     }
 
@@ -375,8 +441,17 @@ impl SoloDiffView {
         };
         let repository = solo_diff.repository.clone();
         let workspace = solo_diff.workspace.clone();
-        Self::open_or_focus(entry, repository, diff_base, workspace.clone(), window, cx)
-            .detach_and_notify_err(workspace, window, cx);
+        Self::open_or_focus(
+            entry,
+            repository,
+            diff_base,
+            workspace.clone(),
+            None,
+            false,
+            window,
+            cx,
+        )
+        .detach_and_notify_err(workspace, window, cx);
     }
 
     /// Returns the project path of the buffer's file, if it has one. Unlike
@@ -546,6 +621,14 @@ impl Item for SoloDiffView {
         }
     }
 
+    fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
+        Label::new(self.tab_content_text(params.detail.unwrap_or_default(), cx))
+            .single_line()
+            .color(params.text_color())
+            .when(params.preview, |label| label.italic())
+            .into_any_element()
+    }
+
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         Some(
             self.loaded_diff_buffer
@@ -569,6 +652,14 @@ impl Item for SoloDiffView {
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
         Some("Solo Diff View Opened")
+    }
+
+    fn preserve_preview(&self, cx: &App) -> bool {
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .preserve_preview(cx)
     }
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1003,6 +1094,8 @@ mod tests {
                     repository.clone(),
                     DiffBase::Index,
                     workspace_handle.clone(),
+                    None,
+                    false,
                     window,
                     cx,
                 )
@@ -1039,6 +1132,8 @@ mod tests {
                     repository,
                     DiffBase::Staged,
                     workspace_handle,
+                    None,
+                    false,
                     window,
                     cx,
                 )

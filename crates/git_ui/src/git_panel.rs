@@ -642,6 +642,17 @@ struct SerializedCommitMessage {
     amend_pending: bool,
 }
 
+/// How a file diff opened from the panel is kept in its pane.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FileDiffTab {
+    /// Replaces the pane's preview tab.
+    Preview,
+    /// Opens as a regular tab.
+    Keep,
+    /// Replaces the pane's preview tab, then turns it into a regular tab.
+    PreviewThenKeep,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum GitPanelTab {
     Changes,
@@ -3019,6 +3030,10 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_diffs(FileDiffTab::Keep, window, cx);
+    }
+
+    fn open_file_diffs(&mut self, tab: FileDiffTab, window: &mut Window, cx: &mut Context<Self>) {
         // A file diff shows uncommitted changes, so branch rows open the
         // branch diff instead.
         if self.is_branch_mode() {
@@ -3033,14 +3048,32 @@ impl GitPanel {
                 .and_then(|index| self.section_for_entry_index(index)),
         );
         for entry in self.effective_status_entries() {
-            SoloDiffView::open_or_focus(
+            let open = SoloDiffView::open_or_focus(
                 entry,
                 repository.clone(),
                 diff_base.clone(),
                 self.workspace.clone(),
+                None,
+                tab != FileDiffTab::Keep,
                 window,
                 cx,
-            )
+            );
+            if tab != FileDiffTab::PreviewThenKeep {
+                open.detach_and_notify_err(self.workspace.clone(), window, cx);
+                continue;
+            }
+            let workspace = self.workspace.clone();
+            cx.spawn(async move |_, cx| {
+                let view = open.await?;
+                workspace.update(cx, |workspace, cx| {
+                    if let Some(pane) = workspace.pane_for(&view) {
+                        pane.update(cx, |pane, cx| {
+                            pane.unpreview_item_if_preview(view.entity_id());
+                            cx.notify();
+                        });
+                    }
+                })
+            })
             .detach_and_notify_err(self.workspace.clone(), window, cx);
         }
     }
@@ -3154,11 +3187,11 @@ impl GitPanel {
     ) {
         let entry_primary_click_action =
             GitPanelSettings::get_global(cx).entry_primary_click_action;
+        // Like VS Code, a click previews a file's diff and a double click keeps it open.
         let action = match (entry_primary_click_action, secondary) {
             (GitPanelClickBehavior::ProjectDiff, false) => GitPanelClickBehavior::ProjectDiff,
             (GitPanelClickBehavior::ProjectDiff, true) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, false) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, true) => GitPanelClickBehavior::ProjectDiff,
+            (GitPanelClickBehavior::FileDiff, _) => GitPanelClickBehavior::FileDiff,
             (GitPanelClickBehavior::ViewFile, false) => GitPanelClickBehavior::ViewFile,
             (GitPanelClickBehavior::ViewFile, true) => GitPanelClickBehavior::ProjectDiff,
         };
@@ -3168,7 +3201,15 @@ impl GitPanel {
                 self.focus_handle.focus(window, cx);
             }
             GitPanelClickBehavior::FileDiff => {
-                self.open_solo_diff(&Default::default(), window, cx);
+                let tab = match (entry_primary_click_action, secondary) {
+                    (GitPanelClickBehavior::FileDiff, false) => FileDiffTab::Preview,
+                    // The double click's first click is still previewing the diff, so the
+                    // second click previews it as well rather than racing it to open a
+                    // regular tab that would leave the previous preview open.
+                    (GitPanelClickBehavior::FileDiff, true) => FileDiffTab::PreviewThenKeep,
+                    _ => FileDiffTab::Keep,
+                };
+                self.open_file_diffs(tab, window, cx);
             }
             GitPanelClickBehavior::ViewFile => {
                 self.view_file(&Default::default(), window, cx);
@@ -13139,6 +13180,203 @@ mod tests {
             let staged_staging = staging_for(panel, &repo_path("src/staged.rs"));
             assert_eq!(partial_staging, StageStatus::Unstaged);
             assert_eq!(staged_staging, StageStatus::Unstaged);
+        });
+    }
+
+    async fn setup_git_panel_with_modified_files(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Project>,
+        Entity<Workspace>,
+        Entity<GitPanel>,
+        VisualTestContext,
+    ) {
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "a.rs": "a changed\n",
+                "b.rs": "b changed\n",
+                "c.rs": "c changed\n",
+                "unchanged.rs": "unchanged\n",
+            }),
+            &[
+                ("a.rs", StatusCode::Modified),
+                ("b.rs", StatusCode::Modified),
+                ("c.rs", StatusCode::Modified),
+            ],
+        )
+        .await;
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            for name in ["a", "b", "c"] {
+                state
+                    .head_contents
+                    .insert(repo_path(&format!("{name}.rs")), format!("{name}\n").into());
+            }
+            state
+                .head_contents
+                .insert(repo_path("unchanged.rs"), "unchanged\n".into());
+        })
+        .expect("fake repository should exist");
+        settle_git_panel(&project, &panel, &mut cx).await;
+        (project, workspace, panel, cx)
+    }
+
+    /// The file diffs open in the active pane, and whether each one is the pane's preview.
+    fn file_diff_tabs(
+        workspace: &Entity<Workspace>,
+        cx: &VisualTestContext,
+    ) -> Vec<(String, bool)> {
+        use workspace::Item as _;
+
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            pane.items()
+                .filter_map(|item| {
+                    let view = item.downcast::<SoloDiffView>()?;
+                    Some((
+                        view.read(cx).tab_content_text(0, cx).to_string(),
+                        pane.is_active_preview_item(view.entity_id()),
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    fn click_entry(
+        panel: &Entity<GitPanel>,
+        path: &str,
+        double_click: bool,
+        cx: &mut VisualTestContext,
+    ) {
+        panel.update_in(cx, |panel, window, cx| {
+            let index = panel
+                .entry_by_path(&repo_path(path))
+                .expect("the file should be listed");
+            panel.clear_marks_and_select(index, cx);
+            panel.open_selected_entry_on_click(double_click, window, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_clicking_entries_previews_file_diffs(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, workspace, panel, mut cx) = setup_git_panel_with_modified_files(cx).await;
+
+        click_entry(&panel, "a.rs", false, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx), [("a.rs".into(), true)]);
+
+        click_entry(&panel, "b.rs", false, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx), [("b.rs".into(), true)]);
+
+        click_entry(&panel, "b.rs", true, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx), [("b.rs".into(), false)]);
+
+        click_entry(&panel, "a.rs", false, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(
+            file_diff_tabs(&workspace, &cx),
+            [("b.rs".into(), false), ("a.rs".into(), true)]
+        );
+
+        // The second click of a double click starts before the first one's diff has loaded.
+        click_entry(&panel, "c.rs", false, &mut cx);
+        click_entry(&panel, "c.rs", true, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(
+            file_diff_tabs(&workspace, &cx),
+            [("b.rs".into(), false), ("c.rs".into(), false)]
+        );
+
+        click_entry(&panel, "a.rs", false, &mut cx);
+        cx.run_until_parked();
+        let editor = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .expect("the file diff should expose its editor")
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.insert("edited ", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            file_diff_tabs(&workspace, &cx),
+            [
+                ("b.rs".into(), false),
+                ("c.rs".into(), false),
+                ("a.rs".into(), false)
+            ]
+        );
+
+        click_entry(&panel, "b.rs", false, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx).len(), 3);
+    }
+
+    #[gpui::test]
+    async fn test_open_uncommitted_changes_in_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, workspace, _, mut cx) = setup_git_panel_with_modified_files(cx).await;
+        let project_path = |name: &str, cx: &VisualTestContext| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .find_project_path(Path::new(path!("/project")).join(name), cx)
+                    .expect("the file should be in the project")
+            })
+        };
+        let changed = project_path("a.rs", &cx);
+        let unchanged = project_path("unchanged.rs", &cx);
+        project.read_with(&cx, |project, cx| {
+            assert!(crate::has_uncommitted_changes(project, &changed, cx));
+            assert!(!crate::has_uncommitted_changes(project, &unchanged, cx));
+        });
+
+        let (first_pane, second_pane) = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let first_pane = workspace.active_pane().clone();
+            let second_pane = workspace.split_pane(
+                first_pane.clone(),
+                workspace::SplitDirection::Right,
+                window,
+                cx,
+            );
+            (first_pane, second_pane)
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, _| {
+            assert_eq!(workspace.active_pane(), &second_pane);
+        });
+
+        cx.update(|window, cx| {
+            crate::open_uncommitted_changes(
+                &workspace,
+                &changed,
+                first_pane.downgrade(),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let first_pane_diffs = first_pane.read_with(&cx, |pane, _| {
+            pane.items()
+                .filter(|item| item.downcast::<SoloDiffView>().is_some())
+                .count()
+        });
+        let second_pane_diffs = second_pane.read_with(&cx, |pane, _| {
+            pane.items()
+                .filter(|item| item.downcast::<SoloDiffView>().is_some())
+                .count()
+        });
+        assert_eq!((first_pane_diffs, second_pane_diffs), (1, 0));
+        workspace.read_with(&cx, |workspace, cx| {
+            let diff = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("the file diff should be active");
+            assert_eq!(diff.project_path(cx), Some(changed.clone()));
+            assert!(!first_pane.read(cx).is_active_preview_item(diff.entity_id()));
         });
     }
 
