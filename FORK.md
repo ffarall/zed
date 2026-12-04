@@ -15,9 +15,17 @@ The new `github_pull_requests` crate brings pull request reviews into Zed. It wo
 - Expanding a pull request shows its changed files, nested in their folders or as a flat list. Folder chains with a single child are merged (for example `crates/editor`). A header button switches between the two layouts and saves the choice in `pull_requests.tree_view`.
 - Every file and folder has a Viewed checkbox that is synced with GitHub. A folder's checkbox is half-checked when only some of its files are viewed, and clicking it marks or unmarks every file inside it.
 
+### Comments panel
+
+- Docked at the bottom by default, with a status bar button. Like VS Code's Comments panel, it lists a pull request's review threads grouped by file. Each thread shows whether it's resolved or pending, its first comment's author and first line, its number of replies and its line.
+- It shows the pull request of the last active Overview or diff tab, otherwise the checked out branch's. Checking out another branch switches to its pull request, unless a pull request tab is active.
+- Clicking a thread opens its file's diff in a preview tab, moved to the thread with the cursor on its line, and expands the thread if it's collapsed. Double-clicking keeps the tab open. Outdated threads have no position in the current diff, so their file opens at the top.
+- Threads with replies expand to list them. Hovering a thread shows buttons to reply (which opens the thread with a reply focused), resolve or unresolve it, and open it on GitHub.
+- The header shows the number of unresolved threads and opens the pull request's Overview when its title is clicked. Its filter menu hides resolved or outdated threads, and a text box filters threads by file, author or comment text.
+
 ### Overview tab
 
-Shows a pull request's description, timeline, checks, reviewers, assignees, labels and reactions. From there you can comment, submit a review, merge (including auto-merge), close, reopen, mark a draft as ready for review, and check out its branch.
+Shows a pull request's description, timeline, checks, reviewers, assignees, labels and reactions. From there you can comment, submit a review, merge (including auto-merge), close, reopen, mark a draft as ready for review, and check out its branch. Clicking the file and line above a review thread in the timeline opens that file's diff, moved to the thread.
 
 ### Diff tabs
 
@@ -54,6 +62,7 @@ None of these have default key bindings. The command palette shows them as, for 
 | Action | Description |
 | --- | --- |
 | `pull_requests::ToggleFocus` | Toggles focus on the pull requests panel |
+| `pull_requests::ToggleCommentsPanel` | Toggles focus on the comments panel |
 | `pull_requests::ToggleTreeView` | Switches the changed files between the folder tree and a flat list |
 | `pull_requests::OpenCurrentBranchPullRequest` | Opens the pull request for the checked out branch |
 | `pull_requests::ReviewCurrentBranchPullRequest` | Opens the changes of the pull request for the checked out branch |
@@ -82,6 +91,8 @@ None of these have default key bindings. The command palette shows them as, for 
 | `pull_requests.show_comments_in_editors` | `true` | Whether to show the checked out pull request's review threads in editors |
 | `pull_requests.tree_view` | `true` | Whether to show changed files nested in their folders rather than as a flat list |
 | `pull_requests.queries` | See below | The categories listed in the pull requests panel |
+| `pull_requests.comments_panel.button` | `true` | Whether to show the comments panel button in the status bar |
+| `pull_requests.comments_panel.dock` | `"bottom"` | Where to dock the comments panel (`left`, `bottom` or `right`) |
 | `git_panel.entry_primary_click_action` | `"file_diff"` (upstream: `"project_diff"`) | What clicking a changed file in the git panel does |
 
 Queries use GitHub's search syntax and are limited to the selected repository. `${user}` is replaced with your GitHub username. By default there is one category, "All Open", which is collapsed because listing every open pull request can be slow. For example, to also list the pull requests waiting for your review and the ones you created:
@@ -129,7 +140,7 @@ These are the places where merges from upstream can conflict. The `crates/github
 | `crates/editor/src/config.rs`, `editor.rs`, `element.rs`, `element/mouse.rs`, `git.rs` | Diff review handler and row filter |
 | `crates/git_ui/src/git_panel.rs`, `git_ui.rs`, `solo_diff_view.rs` | File diff preview tabs and the "Open Changes" button |
 | `crates/gpui/src/app.rs`, `crates/gpui/src/platform.rs`, `crates/gpui_macos/src/platform.rs` | `App::set_app_icon` |
-| `crates/zed/src/main.rs`, `crates/zed/src/zed.rs` | Registering the pull requests panel and status item, and setting the app icon |
+| `crates/zed/src/main.rs`, `crates/zed/src/zed.rs` | Registering the pull requests and comments panels and the status item, and setting the app icon |
 | `crates/zed/src/zed/quick_action_bar.rs` | The "Open Changes" button |
 | `crates/zed/src/visual_test_runner.rs` | Pull request and git visual test scenarios |
 | `crates/zed/resources/app-icon-dev.png`, `app-icon-dev@2x.png` | Dev app icon |

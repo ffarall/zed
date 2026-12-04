@@ -172,6 +172,14 @@ impl WorkingCopy {
     }
 }
 
+/// A review thread to move to once a diff is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealThread {
+    pub thread_id: SharedString,
+    /// Whether to also focus a reply to the thread.
+    pub reply: bool,
+}
+
 /// The two editors of the split view. The unified view only has [`EditorSide::Rhs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EditorSide {
@@ -233,6 +241,7 @@ pub struct PullRequestDiff {
     loading: bool,
     load_error: Option<SharedString>,
     reveal_path: Option<SharedString>,
+    pending_thread_reveal: Option<RevealThread>,
     pub(crate) thread_blocks: HashMap<SharedString, ThreadBlock>,
     pub(crate) drafts: Vec<DraftBlock>,
     hide_resolved: bool,
@@ -297,6 +306,7 @@ impl PullRequestDiff {
             number,
             None,
             reveal_path,
+            None,
             window,
             cx,
         ) else {
@@ -305,9 +315,9 @@ impl PullRequestDiff {
         workspace.add_item_to_active_pane(Box::new(diff), None, true, window, cx);
     }
 
-    /// Opens the changes of one file in their own tab. Like files opened from the project
-    /// panel, the tab is a preview tab, replaced by the next one opened, when `allow_preview`
-    /// is set.
+    /// Opens the changes of one file in their own tab, moved to `reveal_thread` when it's set.
+    /// Like files opened from the project panel, the tab is a preview tab, replaced by the next
+    /// one opened, when `allow_preview` is set.
     pub fn open_file(
         workspace: &mut Workspace,
         store: Entity<PullRequestStore>,
@@ -315,6 +325,7 @@ impl PullRequestDiff {
         number: u64,
         path: SharedString,
         allow_preview: bool,
+        reveal_thread: Option<RevealThread>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
@@ -326,6 +337,9 @@ impl PullRequestDiff {
                 });
             }
             workspace.activate_item(&existing, true, true, window, cx);
+            if let Some(target) = reveal_thread {
+                existing.update(cx, |diff, cx| diff.reveal_thread(target, window, cx));
+            }
             return;
         }
         let Some(diff) = Self::create(
@@ -335,6 +349,7 @@ impl PullRequestDiff {
             number,
             Some(path),
             None,
+            reveal_thread,
             window,
             cx,
         ) else {
@@ -374,6 +389,7 @@ impl PullRequestDiff {
         number: u64,
         single_file: Option<SharedString>,
         reveal_path: Option<SharedString>,
+        reveal_thread: Option<RevealThread>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Option<Entity<Self>> {
@@ -395,6 +411,7 @@ impl PullRequestDiff {
                 project,
                 single_file,
                 reveal_path,
+                reveal_thread,
                 window,
                 cx,
             )
@@ -408,6 +425,7 @@ impl PullRequestDiff {
         project: Entity<Project>,
         single_file: Option<SharedString>,
         reveal_path: Option<SharedString>,
+        reveal_thread: Option<RevealThread>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -502,6 +520,7 @@ impl PullRequestDiff {
             loading: false,
             load_error: None,
             reveal_path,
+            pending_thread_reveal: reveal_thread,
             thread_blocks: HashMap::default(),
             drafts: Vec::new(),
             hide_resolved: false,
@@ -721,29 +740,26 @@ impl PullRequestDiff {
         }
         if is_first_load {
             // Excerpts inserted into an empty multibuffer leave its cursor at the end, where
-            // there would be no next thread or file to move to.
-            for editor in [Some(self.rhs_editor(cx)), self.lhs_editor(cx)]
-                .into_iter()
-                .flatten()
-            {
-                editor.update(cx, |editor, cx| {
-                    let start = editor
-                        .buffer()
-                        .read(cx)
-                        .snapshot(cx)
-                        .anchor_before(Point::zero());
-                    editor.change_selections(
-                        SelectionEffects::no_scroll(),
-                        window,
-                        cx,
-                        |selections| selections.select_anchor_ranges([start..start]),
-                    );
+            // there would be no next thread or file to move to. The split view's left editor
+            // follows the right one's cursor once this update completes, so moving its cursor
+            // too would undo the moves to a revealed file or thread below.
+            self.rhs_editor(cx).update(cx, |editor, cx| {
+                let start = editor
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .anchor_before(Point::zero());
+                editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                    selections.select_anchor_ranges([start..start])
                 });
-            }
+            });
         }
         self.sync_threads(cx);
         if let Some(path) = self.reveal_path.take() {
             self.reveal(path, window, cx);
+        }
+        if let Some(target) = self.pending_thread_reveal.take() {
+            self.reveal_thread(target, window, cx);
         }
         cx.notify();
     }
@@ -811,6 +827,41 @@ impl PullRequestDiff {
                 cx,
             );
         }
+    }
+
+    /// Moves to a review thread and expands it. Threads that have no position in the diff,
+    /// like outdated ones, leave the view where it is.
+    pub(crate) fn reveal_thread(
+        &mut self,
+        target: RevealThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loaded_head.is_none() {
+            self.pending_thread_reveal = Some(target);
+            return;
+        }
+        let is_resolved = self.pull_request.read(cx).details().is_some_and(|details| {
+            details
+                .review_threads
+                .iter()
+                .any(|thread| thread.id == target.thread_id && thread.is_resolved)
+        });
+        if self.hide_resolved && is_resolved {
+            self.set_hide_resolved(false, cx);
+        }
+        let Some(block) = self.thread_blocks.get(&target.thread_id) else {
+            return;
+        };
+        let (side, row, view) = (block.side, block.row, block.view.clone());
+        self.select_row(side, row, Autoscroll::top_relative(4.), window, cx);
+        view.update(cx, |view, cx| {
+            if target.reply {
+                view.start_reply(window, cx);
+            } else {
+                view.expand(cx);
+            }
+        });
     }
 
     fn select_row(
@@ -1314,7 +1365,9 @@ impl PullRequestDiff {
                 window,
                 cx,
                 move |workspace, window, cx| {
-                    Self::open_file(workspace, store, repository, number, path, true, window, cx)
+                    Self::open_file(
+                        workspace, store, repository, number, path, true, None, window, cx,
+                    )
                 },
             );
             return;
@@ -2110,7 +2163,7 @@ pub struct ThreadView {
     markdown: MarkdownCache,
     pub(crate) reply_editor: Option<Entity<Editor>>,
     editing: Option<(SharedString, Entity<Editor>)>,
-    collapsed: bool,
+    pub(crate) collapsed: bool,
 }
 
 impl ThreadView {
@@ -2144,6 +2197,24 @@ impl ThreadView {
             self.collapsed = thread.is_resolved;
         }
         self.thread = thread;
+        cx.notify();
+    }
+
+    pub(crate) fn expand(&mut self, cx: &mut Context<Self>) {
+        self.collapsed = false;
+        cx.notify();
+    }
+
+    /// Expands the thread and focuses a reply to it.
+    pub(crate) fn start_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.collapsed = false;
+        if self.thread.viewer_can_reply {
+            let editor = self
+                .reply_editor
+                .get_or_insert_with(|| new_comment_editor("Reply…", window, cx))
+                .clone();
+            window.focus(&editor.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
@@ -2645,10 +2716,7 @@ impl Render for ThreadView {
                                                 .size(IconSize::XSmall),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let editor = new_comment_editor("Reply…", window, cx);
-                                            window.focus(&editor.focus_handle(cx), cx);
-                                            this.reply_editor = Some(editor);
-                                            cx.notify();
+                                            this.start_reply(window, cx)
                                         })),
                                 ),
                             ),

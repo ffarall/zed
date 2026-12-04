@@ -8,6 +8,7 @@ This is a fork of [zed-industries/zed](https://github.com/zed-industries/zed) th
 
 - A pull requests panel to browse, check out, review, comment on, create and merge pull requests without leaving the editor.
 - Diffs that show whole files side by side, one file per tab, with Viewed checkboxes and a folder tree of changed files.
+- A comments panel that lists a pull request's review threads by file and jumps to them in the diff.
 - The same file diffs from the git panel, plus an "Open Changes" button on editors of files with uncommitted changes.
 
 Everything else follows upstream. See [FORK.md](./FORK.md) for the full list of differences.

@@ -1,7 +1,10 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use credentials_provider::test_support::FakeCredentialsProvider;
-use gpui::{AppContext as _, BorrowAppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    AppContext as _, BorrowAppContext as _, Entity, Focusable as _, TestAppContext,
+    VisualTestContext,
+};
 use multi_buffer::{MultiBufferRow, ToPoint as _};
 use pretty_assertions::assert_eq;
 use project::{FakeFs, Project};
@@ -12,8 +15,11 @@ use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
 use crate::{
     api::{DiffSide, PullRequestState, RepositoryName, ReviewDecision, ReviewEvent, ViewedState},
+    comments_panel::PullRequestCommentsPanel,
     diff_view::{EditorSide, PullRequestDiff, commentable_rows_for},
-    fake_github::{CLIENT_BASE, CLIENT_HEAD, FakeGithub, RETRY_HEAD, sample_github},
+    fake_github::{
+        CLIENT_BASE, CLIENT_HEAD, FakeGithub, FakeThread, RETRY_HEAD, review_comment, sample_github,
+    },
     overview::PullRequestOverview,
     panel::PullRequestsPanel,
     store::{PullRequestStore, parse_github_remote_url},
@@ -119,6 +125,7 @@ fn open_file_diff(
             42,
             path.to_string().into(),
             allow_preview,
+            None,
             window,
             cx,
         );
@@ -819,11 +826,7 @@ async fn test_panel_file_list(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    // Pull request #42 is listed under the local branches and in the review requests.
-    panel.update(cx, |panel, cx| {
-        panel.toggle_category(1, cx);
-        panel.toggle_pull_request(0, 0, cx);
-    });
+    panel.update(cx, |panel, cx| panel.toggle_pull_request(0, 0, cx));
     cx.run_until_parked();
     let rows = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.file_rows(cx));
 
@@ -1344,6 +1347,221 @@ async fn test_checked_out_diff_edits_working_copy(cx: &mut TestAppContext) {
         assert_eq!(diff.files[0].buffer.read(cx).text(), CLIENT_HEAD);
     });
     assert_eq!(hunk_count(&diff, cx), original_hunk_count);
+}
+
+#[gpui::test]
+async fn test_comments_panel(cx: &mut TestAppContext) {
+    let github = sample_github();
+    github.update_pull_request(42, |pull_request| {
+        pull_request.threads.push(FakeThread {
+            id: "PRRT_outdated".into(),
+            path: "src/retry.rs".into(),
+            line: Some(3),
+            start_line: None,
+            side: "RIGHT".into(),
+            is_resolved: false,
+            is_outdated: true,
+            comments: vec![review_comment(
+                "PRRC_5",
+                "bob",
+                "Is this still needed?",
+                "PRR_alice",
+            )],
+        });
+    });
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        cx.new(|cx| PullRequestCommentsPanel::new(workspace, window, cx))
+    });
+    cx.run_until_parked();
+    let rows = |panel: &Entity<PullRequestCommentsPanel>, cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| panel.rows(cx))
+    };
+    let shown_number = |panel: &Entity<PullRequestCommentsPanel>, cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, cx| {
+            panel
+                .pull_request()
+                .map(|pull_request| pull_request.read(cx).number())
+        })
+    };
+    let thread_row = |diff: &Entity<PullRequestDiff>, id: &str, cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, _| {
+            diff.thread_blocks
+                .get(id)
+                .map(|block| block.row)
+                .expect("the thread is shown")
+        })
+    };
+    let left_row = "  alice: The old timeout was documented somewhere. [Line 10]";
+    let timeout_row = "  alice: Why lower the timeout to 10 seconds? [Line 13]";
+    let resolved_row = "  alice: Nice! [Line 19]";
+    let outdated_row = "  bob: Is this still needed? [Line 3]";
+
+    // Without a pull request tab, the checked out branch's pull request is shown.
+    assert_eq!(shown_number(&panel, cx), Some(42));
+    assert_eq!(
+        rows(&panel, cx),
+        vec![
+            "src/client.rs (3)",
+            left_row,
+            timeout_row,
+            resolved_row,
+            "src/retry.rs (1)",
+            outdated_row,
+        ]
+    );
+
+    // Threads expand to show their replies, and files collapse.
+    panel.update(cx, |panel, cx| {
+        panel.toggle_row(timeout_row, cx);
+        panel.toggle_row("src/retry.rs (1)", cx);
+    });
+    assert_eq!(
+        rows(&panel, cx),
+        vec![
+            "src/client.rs (3)",
+            left_row,
+            timeout_row,
+            "    octocat: Retries make up for it.",
+            resolved_row,
+            "src/retry.rs (1)",
+        ]
+    );
+
+    // The filter matches paths, authors and comments.
+    panel.update_in(cx, |panel, window, cx| {
+        panel
+            .filter_editor
+            .update(cx, |editor, cx| editor.set_text("retries", window, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rows(&panel, cx),
+        vec![
+            "src/client.rs (1)",
+            timeout_row,
+            "    octocat: Retries make up for it."
+        ]
+    );
+    panel.update_in(cx, |panel, window, cx| {
+        panel
+            .filter_editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        panel.set_filters(false, false, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rows(&panel, cx),
+        vec![
+            "src/client.rs (2)",
+            left_row,
+            timeout_row,
+            "    octocat: Retries make up for it.",
+        ]
+    );
+    panel.update(cx, |panel, cx| panel.set_filters(true, true, cx));
+
+    // Clicking a thread opens its file's changes at the thread.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_row(timeout_row, true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+    let diff = active_diff(&workspace, cx);
+    assert_eq!(cursor_row(&diff, cx), thread_row(&diff, "PRRT_timeout", cx));
+
+    // Revealing a resolved thread moves to it in the open tab and expands it.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_row(resolved_row, true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(active_diff(&workspace, cx).entity_id(), diff.entity_id());
+    assert_eq!(
+        cursor_row(&diff, cx),
+        thread_row(&diff, "PRRT_resolved", cx)
+    );
+    let resolved_view = diff.read_with(cx, |diff, _| {
+        diff.thread_blocks
+            .get("PRRT_resolved")
+            .map(|block| block.view.clone())
+            .expect("the resolved thread is shown")
+    });
+    assert!(!resolved_view.read_with(cx, |view, _| view.collapsed));
+
+    // Replying keeps the tab open and focuses the reply.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.reply_to_row(timeout_row, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![("client.rs (#42)".into(), false)]
+    );
+    let reply_editor = diff
+        .read_with(cx, |diff, cx| {
+            diff.thread_blocks
+                .get("PRRT_timeout")
+                .and_then(|block| block.view.read(cx).reply_editor.clone())
+        })
+        .expect("a reply is started");
+    assert!(cx.update(|window, cx| reply_editor.focus_handle(cx).is_focused(window)));
+
+    // Resolving a thread from the panel resolves it on GitHub.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.toggle_resolved_row(timeout_row, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        github
+            .mutation_names()
+            .contains(&"resolveReviewThread".to_string())
+    );
+    let is_resolved = panel.read_with(cx, |panel, cx| {
+        panel
+            .pull_request()
+            .and_then(|pull_request| pull_request.read(cx).details().cloned())
+            .is_some_and(|details| {
+                details
+                    .review_threads
+                    .iter()
+                    .any(|thread| thread.id.as_ref() == "PRRT_timeout" && thread.is_resolved)
+            })
+    });
+    assert!(is_resolved);
+
+    // The panel follows the active pull request tab.
+    let store = store(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        PullRequestOverview::open(
+            workspace,
+            store,
+            RepositoryName::new("zed-industries", "zed"),
+            43,
+            window,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(shown_number(&panel, cx), Some(43));
+    assert_eq!(rows(&panel, cx), Vec::<String>::new());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.activate_item(&diff, true, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(shown_number(&panel, cx), Some(42));
+
+    // Outdated threads have no position in the diff, so their file opens at the top.
+    panel.update_in(cx, |panel, window, cx| {
+        panel.click_row(outdated_row, true, window, cx)
+    });
+    cx.run_until_parked();
+    let retry = active_diff(&workspace, cx);
+    assert_eq!(
+        retry.read_with(cx, |diff, _| diff.single_file().cloned()),
+        Some("src/retry.rs".into())
+    );
+    assert_eq!(cursor_row(&retry, cx), 0);
 }
 
 #[test]
