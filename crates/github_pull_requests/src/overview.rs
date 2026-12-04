@@ -31,7 +31,7 @@ use crate::{
         label_chip, merged_color, new_comment_editor, render_comment_editor, review_decision_icon,
         review_state_description, section_header, state_badge,
     },
-    diff_view::PullRequestDiff,
+    diff_view::{PullRequestDiff, RevealThread},
     pull_request::{PullRequest, PullRequestEvent},
     store::PullRequestStore,
 };
@@ -498,17 +498,28 @@ impl PullRequestOverview {
         });
     }
 
-    fn open_file_changes(
-        &mut self,
-        path: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Opens the changes of a thread's file, moved to the thread.
+    fn open_thread(&mut self, thread: &ReviewThread, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         let repository = self.pull_request.read(cx).repository().clone();
         let number = self.pull_request.read(cx).number();
+        let path = thread.path.clone();
+        let target = RevealThread {
+            thread_id: thread.id.clone(),
+            reply: false,
+        };
         crate::defer_workspace_update(&self.workspace, window, cx, move |workspace, window, cx| {
-            PullRequestDiff::open_file(workspace, store, repository, number, path, true, window, cx)
+            PullRequestDiff::open_file(
+                workspace,
+                store,
+                repository,
+                number,
+                path,
+                true,
+                Some(target),
+                window,
+                cx,
+            )
         });
     }
 
@@ -927,7 +938,7 @@ impl PullRequestOverview {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = thread.path.clone();
+        let clicked_thread = thread.clone();
         let line = thread.display_line();
         let start_line = thread.start_line.or(thread.original_start_line);
         let location = match (start_line, line) {
@@ -1015,7 +1026,7 @@ impl PullRequestOverview {
                     .cursor_pointer()
                     .hover(|style| style.bg(cx.theme().colors().element_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_file_changes(path.clone(), window, cx)
+                        this.open_thread(&clicked_thread, window, cx)
                     }))
                     .child(
                         Icon::new(IconName::FileDiff)

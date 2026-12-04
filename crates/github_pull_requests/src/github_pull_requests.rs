@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 mod checkout;
+pub mod comments_panel;
 mod components;
 mod create;
 pub mod diff_view;
@@ -37,6 +38,7 @@ use workspace::{
 use crate::{
     api::PullRequestSummary,
     auth::GithubAuth,
+    comments_panel::{PullRequestCommentsPanel, ToggleCommentsPanel},
     diff_view::PullRequestDiff,
     overview::PullRequestOverview,
     panel::{PullRequestsPanel, ToggleFocus},
@@ -82,6 +84,9 @@ pub fn init_with(
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<PullRequestsPanel>(window, cx);
+        });
+        workspace.register_action(|workspace, _: &ToggleCommentsPanel, window, cx| {
+            workspace.toggle_panel_focus::<PullRequestCommentsPanel>(window, cx);
         });
         workspace.register_action(|workspace, _: &OpenCurrentBranchPullRequest, window, cx| {
             open_current_branch_pull_request(workspace, false, window, cx);
@@ -188,11 +193,14 @@ pub struct PullRequestsSettings {
     pub show_comments_in_editors: bool,
     pub tree_view: bool,
     pub queries: Vec<(SharedString, SharedString)>,
+    pub comments_panel_button: bool,
+    pub comments_panel_dock: workspace::dock::DockPosition,
 }
 
 impl Settings for PullRequestsSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let pull_requests = content.pull_requests.clone().unwrap_or_default();
+        let comments_panel = pull_requests.comments_panel.clone().unwrap_or_default();
         Self {
             button: pull_requests.button.unwrap_or(true),
             dock: pull_requests
@@ -211,6 +219,11 @@ impl Settings for PullRequestsSettings {
                 .into_iter()
                 .map(|query| (query.label.into(), query.query.into()))
                 .collect(),
+            comments_panel_button: comments_panel.button.unwrap_or(true),
+            comments_panel_dock: comments_panel
+                .dock
+                .map(Into::into)
+                .unwrap_or(workspace::dock::DockPosition::Bottom),
         }
     }
 }

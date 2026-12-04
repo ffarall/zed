@@ -1568,7 +1568,7 @@ impl RetryPolicy {
 }
 ";
 
-fn review_comment(id: &str, author: &str, body: &str, review_id: &str) -> FakeReviewComment {
+pub fn review_comment(id: &str, author: &str, body: &str, review_id: &str) -> FakeReviewComment {
     FakeReviewComment {
         id: id.into(),
         author: author.into(),

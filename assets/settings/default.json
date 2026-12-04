@@ -1106,7 +1106,14 @@
     // local pull request branches. Queries use GitHub's search syntax and are
     // limited to the selected repository. `${user}` is replaced with your
     // GitHub username.
-    "queries": [{ "label": "All Open", "query": "is:open" }]
+    "queries": [{ "label": "All Open", "query": "is:open" }],
+    // The panel listing the review comments of a pull request.
+    "comments_panel": {
+      // Whether to show the comments panel button in the status bar.
+      "button": true,
+      // Where to dock the comments panel. Can be 'left', 'bottom' or 'right'.
+      "dock": "bottom"
+    }
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.

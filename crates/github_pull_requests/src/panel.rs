@@ -146,7 +146,7 @@ pub(crate) fn expand_query(template: &str, user: &str, repository: &RepositoryNa
     terms.join(" ")
 }
 
-fn indent_spacer(level: usize) -> impl IntoElement {
+pub(crate) fn indent_spacer(level: usize) -> impl IntoElement {
     div().flex_none().w(px(level as f32 * 16.))
 }
 
@@ -711,6 +711,7 @@ impl PullRequestsPanel {
                 number,
                 path,
                 allow_preview,
+                None,
                 window,
                 cx,
             );

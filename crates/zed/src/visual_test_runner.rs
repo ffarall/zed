@@ -3818,8 +3818,13 @@ fn run_pull_requests_visual_tests(
     update_baseline: bool,
 ) -> Result<TestResult> {
     use github_pull_requests::{
-        api::RepositoryName, diff_view::PullRequestDiff, fake_github,
-        overview::PullRequestOverview, panel::PullRequestsPanel, store::PullRequestStore,
+        api::RepositoryName,
+        comments_panel::PullRequestCommentsPanel,
+        diff_view::{PullRequestDiff, RevealThread},
+        fake_github,
+        overview::PullRequestOverview,
+        panel::PullRequestsPanel,
+        store::PullRequestStore,
     };
     use gpui::{BorrowAppContext as _, TaskExt as _};
 
@@ -4024,6 +4029,7 @@ fn run_pull_requests_visual_tests(
                 42,
                 "src/client.rs".into(),
                 true,
+                None,
                 window,
                 cx,
             );
@@ -4075,6 +4081,51 @@ fn run_pull_requests_visual_tests(
     }
     results.push(run_visual_test(
         "pull_request_editor_comments",
+        workspace_window.into(),
+        cx,
+        update_baseline,
+    ));
+
+    // The comments panel lists the checked out branch's review threads, and opening one moves
+    // the file's diff to it.
+    let (weak_workspace, async_window_cx) = workspace_window
+        .update(cx, |workspace, window, cx| {
+            (workspace.weak_handle(), window.to_async(cx))
+        })?;
+    cx.background_executor.allow_parking();
+    let comments_panel = cx
+        .foreground_executor
+        .block_test(PullRequestCommentsPanel::load(
+            weak_workspace,
+            async_window_cx,
+        ))?;
+    cx.background_executor.forbid_parking();
+    workspace_window.update(cx, |workspace, window, cx| {
+        workspace.add_panel(comments_panel.clone(), window, cx);
+        workspace.open_panel::<PullRequestCommentsPanel>(window, cx);
+        if let Some(store) = PullRequestStore::for_project(workspace.project(), cx) {
+            PullRequestDiff::open_file(
+                workspace,
+                store,
+                repository.clone(),
+                42,
+                "src/client.rs".into(),
+                true,
+                Some(RevealThread {
+                    thread_id: "PRRT_resolved".into(),
+                    reply: false,
+                }),
+                window,
+                cx,
+            );
+        }
+    })?;
+    for _ in 0..10 {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    results.push(run_visual_test(
+        "pull_request_comments_panel",
         workspace_window.into(),
         cx,
         update_baseline,

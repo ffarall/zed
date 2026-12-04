@@ -753,6 +753,21 @@ pub struct PullRequestsSettingsContent {
     /// search syntax and are limited to the selected repository. `${user}` is
     /// replaced with your GitHub username.
     pub queries: Option<Vec<PullRequestQueryContent>>,
+    /// Configuration of the panel listing a pull request's review comments.
+    pub comments_panel: Option<PullRequestCommentsPanelSettingsContent>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct PullRequestCommentsPanelSettingsContent {
+    /// Whether to show the comments panel button in the status bar.
+    ///
+    /// Default: true
+    pub button: Option<bool>,
+    /// Where to dock the comments panel.
+    ///
+    /// Default: bottom
+    pub dock: Option<DockPosition>,
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, Debug)]
