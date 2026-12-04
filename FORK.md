@@ -24,6 +24,7 @@ Shows a pull request's description, timeline, checks, reviewers, assignees, labe
 - Clicking a changed file opens only that file's changes in a tab named like `client.rs (#42)`. It is a preview tab with an italic title, so opening another file replaces it. Double-clicking the file or starting a comment keeps the tab open.
 - An "All Changes" button opens every changed file in one view, scrolled to the current file.
 - Files are shown whole, side by side, with matching lines aligned. The Unified/Split toggle (or the `diff_view_style` setting) switches to the unified layout.
+- When the pull request's branch is checked out, the right side shows the project's own files, so you can edit and save them from the diff, and the diff updates as you type. Otherwise it shows GitHub's version of the files, which is read-only.
 - Git change markers are shown in the scrollbar.
 - Review threads, pending review drafts, suggested changes, replies, and resolving or unresolving threads all happen inline. Comments on old lines are shown on the left side and the rest on the right.
 - The gutter comment button (drag to select several lines) is only offered on lines GitHub accepts comments on: the diff's hunks plus three lines of context around them.

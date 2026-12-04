@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -23,16 +24,17 @@ use gpui::{
     WeakEntity, Window, actions,
 };
 use language::{
-    Buffer, Capability, DiskState, LanguageRegistry, LineEnding, Point, ReplicaId, Rope, TextBuffer,
+    Buffer, BufferEvent, Capability, DiskState, LanguageRegistry, LineEnding, Point, ReplicaId,
+    Rope, TextBuffer,
 };
 use multi_buffer::{MultiBufferRow, PathKey, ToPoint as _};
-use project::{Project, ProjectPath, WorktreeId};
+use project::{Project, ProjectItem, ProjectPath, WorktreeId, git_store::Repository};
 use settings::Settings as _;
 use ui::{Checkbox, IconButtonShape, ToggleState, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, Workspace,
-    item::{ItemEvent, TabContentParams},
+    item::{ItemEvent, SaveOptions, TabContentParams},
     notifications::NotifyTaskExt as _,
     searchable::SearchableItemHandle,
 };
@@ -50,10 +52,12 @@ use crate::{
     file_tree::file_order,
     overview::PullRequestOverview,
     pull_request::{FileContents, PullRequest, PullRequestEvent},
-    store::PullRequestStore,
+    store::{PullRequestStore, PullRequestStoreEvent},
 };
 
 const FILE_SORT_PREFIX: u64 = 1;
+
+const DIFF_UPDATE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 actions!(
     pull_requests,
@@ -130,7 +134,42 @@ impl language::File for PullRequestFile {
 pub(crate) struct LoadedFile {
     pub(crate) file: ChangedFile,
     pub(crate) buffer: Entity<Buffer>,
-    diff: Entity<BufferDiff>,
+    pub(crate) diff: Entity<BufferDiff>,
+    base_text: Option<Arc<str>>,
+    /// Whether `buffer` is the project's editable buffer for the file, rather than a read-only
+    /// copy of the pull request's version.
+    pub(crate) is_working_copy: bool,
+}
+
+/// Where the files of a checked out pull request are opened from, so they can be edited.
+struct WorkingCopy {
+    project: Entity<Project>,
+    repository: Entity<Repository>,
+}
+
+impl WorkingCopy {
+    async fn open_buffer(
+        &self,
+        path: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Option<Entity<Buffer>>> {
+        let open_buffer = cx.update(|_, cx| {
+            let path = RelPath::from_unix_str(path).ok()?;
+            let repo_path = git::repository::RepoPath::from_rel_path(path);
+            let project_path = self
+                .repository
+                .read(cx)
+                .repo_path_to_project_path(&repo_path, cx)?;
+            Some(
+                self.project
+                    .update(cx, |project, cx| project.open_buffer(project_path, cx)),
+            )
+        })?;
+        match open_buffer {
+            Some(open_buffer) => Ok(Some(open_buffer.await?)),
+            None => Ok(None),
+        }
+    }
 }
 
 /// The two editors of the split view. The unified view only has [`EditorSide::Rhs`].
@@ -188,6 +227,9 @@ pub struct PullRequestDiff {
     commentable_rows: CommentableRows,
     pub(crate) files: Vec<LoadedFile>,
     loaded_head: Option<SharedString>,
+    loaded_from_working_copy: bool,
+    working_copy_subscriptions: Vec<Subscription>,
+    diff_updates: HashMap<language::BufferId, Task<()>>,
     loading: bool,
     load_error: Option<SharedString>,
     reveal_path: Option<SharedString>,
@@ -371,7 +413,9 @@ impl PullRequestDiff {
     ) -> Self {
         let language_registry = project.read(cx).languages().clone();
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            // Read-only buffers stay read-only in a writable multibuffer, and the right editor
+            // is read-only until the files are loaded from a checked out working copy.
+            let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -422,6 +466,17 @@ impl PullRequestDiff {
                     }
                 },
             ),
+            // Checking the pull request out, or switching away from it, changes whether its
+            // files are loaded from the working copy.
+            cx.subscribe_in(&store, window, |this, _, event, window, cx| {
+                if matches!(
+                    event,
+                    PullRequestStoreEvent::ContextChanged
+                        | PullRequestStoreEvent::CurrentBranchPullRequestChanged
+                ) {
+                    this.ensure_loaded(window, cx);
+                }
+            }),
             cx.subscribe(&splittable, |_, _, event: &EditorEvent, cx| {
                 cx.emit(event.clone());
             }),
@@ -441,6 +496,9 @@ impl PullRequestDiff {
             commentable_rows,
             files: Vec::new(),
             loaded_head: None,
+            loaded_from_working_copy: false,
+            working_copy_subscriptions: Vec::new(),
+            diff_updates: HashMap::default(),
             loading: false,
             load_error: None,
             reveal_path,
@@ -487,7 +545,11 @@ impl PullRequestDiff {
             return;
         };
         let head = details.head_ref_oid.clone();
-        if self.loading || self.loaded_head.as_ref() == Some(&head) {
+        let from_working_copy = self.store.read(cx).is_checked_out(details);
+        if self.loading
+            || (self.loaded_head.as_ref() == Some(&head)
+                && self.loaded_from_working_copy == from_working_copy)
+        {
             return;
         }
         let Some(files) = pull_request.files().map(|files| {
@@ -515,6 +577,14 @@ impl PullRequestDiff {
             pull_request.load_file_contents(files, cx)
         });
         let worktree_id = self.worktree_id(cx);
+        let working_copy = if from_working_copy {
+            self.store.read(cx).context().map(|context| WorkingCopy {
+                project: self.project.clone(),
+                repository: context.git_repository.clone(),
+            })
+        } else {
+            None
+        };
         let language_registry = self.language_registry.clone();
         self._load_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = async {
@@ -522,7 +592,16 @@ impl PullRequestDiff {
                 let worktree_id = worktree_id.context("the project has no worktree")?;
                 let mut loaded = Vec::with_capacity(contents.len());
                 for content in contents {
-                    loaded.push(build_file(content, worktree_id, &language_registry, cx).await?);
+                    loaded.push(
+                        build_file(
+                            content,
+                            worktree_id,
+                            working_copy.as_ref(),
+                            &language_registry,
+                            cx,
+                        )
+                        .await?,
+                    );
                 }
                 anyhow::Ok(loaded)
             }
@@ -532,7 +611,10 @@ impl PullRequestDiff {
                 match result {
                     Ok(files) => {
                         this.loaded_head = Some(head);
+                        this.loaded_from_working_copy = from_working_copy;
                         this.set_files(files, window, cx);
+                        // The pull request may have been checked out or updated while loading.
+                        this.ensure_loaded(window, cx);
                     }
                     Err(error) => {
                         this.load_error = Some(format!("{error:#}").into());
@@ -581,13 +663,18 @@ impl PullRequestDiff {
             .map(|loaded| path_key(&loaded.file.path))
             .collect();
         let is_first_load = self.files.is_empty();
-        let mut commentable_rows = HashMap::default();
+        for loaded in files.iter().filter(|loaded| loaded.is_working_copy) {
+            // Edits made before the file was shown here shouldn't turn a preview tab into a
+            // regular one.
+            loaded
+                .buffer
+                .update(cx, |buffer, _| buffer.refresh_preview());
+        }
         self.splittable.update(cx, |splittable, cx| {
             for path in old_paths {
                 splittable.remove_excerpts_for_path(path, cx);
             }
             for loaded in &files {
-                commentable_rows.extend(commentable_rows_for(&loaded.buffer, &loaded.diff, cx));
                 // Whole files are shown, like in VS Code, rather than only the changed hunks.
                 let max_point = loaded.buffer.read(cx).max_point();
                 splittable.update_excerpts_for_path(
@@ -600,8 +687,38 @@ impl PullRequestDiff {
                 );
             }
         });
-        *self.commentable_rows.borrow_mut() = commentable_rows;
         self.files = files;
+        self.refresh_commentable_rows(cx);
+        let from_working_copy = self.loaded_from_working_copy;
+        self.rhs_editor(cx)
+            .update(cx, |editor, _| editor.set_read_only(!from_working_copy));
+        self.diff_updates.clear();
+        self.working_copy_subscriptions = self
+            .files
+            .iter()
+            .filter(|loaded| loaded.is_working_copy)
+            .map(|loaded| {
+                cx.subscribe(&loaded.buffer, |this, buffer, event, cx| {
+                    if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded) {
+                        this.schedule_diff_update(buffer, cx);
+                    }
+                })
+            })
+            .collect();
+        // Files edited while they were loading are diffed again.
+        let stale_buffers: Vec<_> = self
+            .files
+            .iter()
+            .filter(|loaded| {
+                loaded.is_working_copy
+                    && loaded.diff.read(cx).snapshot(cx).buffer_version()
+                        != &loaded.buffer.read(cx).version()
+            })
+            .map(|loaded| loaded.buffer.clone())
+            .collect();
+        for buffer in stale_buffers {
+            self.schedule_diff_update(buffer, cx);
+        }
         if is_first_load {
             // Excerpts inserted into an empty multibuffer leave its cursor at the end, where
             // there would be no next thread or file to move to.
@@ -629,6 +746,47 @@ impl PullRequestDiff {
             self.reveal(path, window, cx);
         }
         cx.notify();
+    }
+
+    fn refresh_commentable_rows(&self, cx: &App) {
+        let mut commentable_rows = HashMap::default();
+        for loaded in &self.files {
+            commentable_rows.extend(commentable_rows_for(&loaded.buffer, &loaded.diff, cx));
+        }
+        *self.commentable_rows.borrow_mut() = commentable_rows;
+    }
+
+    /// Recomputes a working copy file's diff after it's edited. Each update replaces the
+    /// previous one, so only the latest edits are diffed.
+    fn schedule_diff_update(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        let buffer_id = buffer.read(cx).remote_id();
+        let Some(loaded) = self.file_for_buffer(buffer_id, cx) else {
+            return;
+        };
+        let diff = loaded.diff.clone();
+        let base_text = loaded.base_text.clone();
+        let update = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DIFF_UPDATE_DEBOUNCE).await;
+            let update = diff.update(cx, |diff, cx| {
+                let base_text_snapshot = diff.base_text(cx);
+                diff.update_diff(
+                    buffer.read(cx).text_snapshot(),
+                    &base_text_snapshot,
+                    base_text,
+                    cx,
+                )
+            });
+            let update = update.await;
+            diff.update(cx, |diff, cx| {
+                diff.set_snapshot(update, cx);
+            });
+            this.update(cx, |this, cx| {
+                this.refresh_commentable_rows(cx);
+                cx.notify();
+            })
+            .log_err();
+        });
+        self.diff_updates.insert(buffer_id, update);
     }
 
     fn reveal(&mut self, path: SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -1843,9 +2001,13 @@ fn remove_editor_blocks(
     }
 }
 
+/// Builds a file's diff against the pull request's merge base. The new version is the
+/// project's buffer when `working_copy` is given and has the file, so it can be edited, and a
+/// read-only copy of the pull request's version otherwise.
 async fn build_file(
     content: FileContents,
     worktree_id: WorktreeId,
+    working_copy: Option<&WorkingCopy>,
     language_registry: &Arc<LanguageRegistry>,
     cx: &mut AsyncWindowContext,
 ) -> Result<LoadedFile> {
@@ -1853,6 +2015,17 @@ async fn build_file(
     let is_binary = base.as_ref().is_some_and(|blob| blob.is_binary)
         || head.as_ref().is_some_and(|blob| blob.is_binary);
     let is_deleted = head.is_none();
+    let working_copy_buffer = match working_copy {
+        Some(working_copy) if !is_binary && !is_deleted => {
+            // A file missing from the working copy is still shown, as on GitHub.
+            working_copy
+                .open_buffer(file.path.as_ref(), cx)
+                .await
+                .log_err()
+                .flatten()
+        }
+        _ => None,
+    };
     let mut new_text = if is_binary {
         "(binary or very large file not shown)".to_string()
     } else {
@@ -1889,18 +2062,22 @@ async fn build_file(
             .and_then(|result| result.log_err()),
         None => None,
     };
-    let buffer = cx.new(|cx| {
-        let text_buffer = TextBuffer::new_normalized(
-            ReplicaId::LOCAL,
-            cx.entity_id().as_non_zero_u64().into(),
-            line_ending,
-            text,
-        );
-        let mut buffer = Buffer::build(text_buffer, Some(blob), Capability::ReadOnly, cx);
-        buffer.set_language_registry(language_registry.clone());
-        buffer.set_language_async(language.clone(), cx);
-        buffer
-    });
+    let is_working_copy = working_copy_buffer.is_some();
+    let buffer = match working_copy_buffer {
+        Some(buffer) => buffer,
+        None => cx.new(|cx| {
+            let text_buffer = TextBuffer::new_normalized(
+                ReplicaId::LOCAL,
+                cx.entity_id().as_non_zero_u64().into(),
+                line_ending,
+                text,
+            );
+            let mut buffer = Buffer::build(text_buffer, Some(blob), Capability::ReadOnly, cx);
+            buffer.set_language_registry(language_registry.clone());
+            buffer.set_language_async(language.clone(), cx);
+            buffer
+        }),
+    };
     let buffer_snapshot = cx.update(|_, cx| buffer.read(cx).snapshot())?;
     let diff = cx.new(|cx| {
         BufferDiff::new(
@@ -1910,15 +2087,18 @@ async fn build_file(
             cx,
         )
     });
+    let base_text = old_text.map(|text| Arc::from(text.as_str()));
     diff.update(cx, |diff, cx| {
-        diff.set_base_text(
-            old_text.map(|text| Arc::from(text.as_str())),
-            buffer_snapshot.text.clone(),
-            cx,
-        )
+        diff.set_base_text(base_text.clone(), buffer_snapshot.text.clone(), cx)
     })
     .await;
-    Ok(LoadedFile { file, buffer, diff })
+    Ok(LoadedFile {
+        file,
+        buffer,
+        diff,
+        base_text,
+        is_working_copy,
+    })
 }
 
 /// A review thread rendered below the line it comments on.
@@ -2781,10 +2961,50 @@ impl Item for PullRequestDiff {
         self.splittable.deactivated(window, cx);
     }
 
-    // The view is read-only, so its only edits load the pull request's files, which shouldn't
-    // turn a preview tab into a regular one.
-    fn preserve_preview(&self, _: &App) -> bool {
-        true
+    // Loading files doesn't edit their buffers, so only editing a working copy file turns a
+    // preview tab into a regular one.
+    fn preserve_preview(&self, cx: &App) -> bool {
+        self.rhs_editor(cx).read(cx).preserve_preview(cx)
+    }
+
+    fn for_each_project_item(&self, cx: &App, f: &mut dyn FnMut(EntityId, &dyn ProjectItem)) {
+        for loaded in self.files.iter().filter(|loaded| loaded.is_working_copy) {
+            f(loaded.buffer.entity_id(), loaded.buffer.read(cx));
+        }
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.splittable.read(cx).is_dirty(cx)
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.splittable.read(cx).has_conflict(cx)
+    }
+
+    fn can_save(&self, cx: &App) -> bool {
+        self.splittable.read(cx).can_save(cx)
+    }
+
+    fn save(
+        &mut self,
+        options: SaveOptions,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.splittable.update(cx, |splittable, cx| {
+            splittable.save(options, project, window, cx)
+        })
+    }
+
+    fn reload(
+        &mut self,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.splittable
+            .update(cx, |splittable, cx| splittable.reload(project, window, cx))
     }
 
     fn act_as_type<'a>(
