@@ -1106,12 +1106,7 @@
     // local pull request branches. Queries use GitHub's search syntax and are
     // limited to the selected repository. `${user}` is replaced with your
     // GitHub username.
-    "queries": [
-      { "label": "Waiting For My Review", "query": "is:open review-requested:${user}" },
-      { "label": "Assigned To Me", "query": "is:open assignee:${user}" },
-      { "label": "Created By Me", "query": "is:open author:${user}" },
-      { "label": "All Open", "query": "is:open" }
-    ]
+    "queries": [{ "label": "All Open", "query": "is:open" }]
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.

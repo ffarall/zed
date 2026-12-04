@@ -84,12 +84,11 @@ None of these have default key bindings. The command palette shows them as, for 
 | `pull_requests.queries` | See below | The categories listed in the pull requests panel |
 | `git_panel.entry_primary_click_action` | `"file_diff"` (upstream: `"project_diff"`) | What clicking a changed file in the git panel does |
 
-Queries use GitHub's search syntax and are limited to the selected repository. `${user}` is replaced with your GitHub username. The defaults are:
+Queries use GitHub's search syntax and are limited to the selected repository. `${user}` is replaced with your GitHub username. By default there is one category, "All Open", which is collapsed because listing every open pull request can be slow. For example, to also list the pull requests waiting for your review and the ones you created:
 
 ```json
 "queries": [
   { "label": "Waiting For My Review", "query": "is:open review-requested:${user}" },
-  { "label": "Assigned To Me", "query": "is:open assignee:${user}" },
   { "label": "Created By Me", "query": "is:open author:${user}" },
   { "label": "All Open", "query": "is:open" }
 ]
