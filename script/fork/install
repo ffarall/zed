@@ -1,0 +1,117 @@
+#!/usr/bin/env sh
+set -eu
+
+# Installs or updates the fork from its latest GitHub release:
+#
+#   curl -fsSL https://raw.githubusercontent.com/ffarall/zed/main/script/fork/install | sh
+#
+# On macOS it installs ~/Applications/Zed.app, which tools that look for Zed.app (like T3 Code's
+# "Open in Zed") find before an official Zed in /Applications. On Linux it installs into ~/.local
+# like upstream's script/install.sh. Both link ~/.local/bin/zed to the fork's CLI.
+#
+# Releases aren't signed with an Apple Developer ID, so macOS refuses to open them when they're
+# downloaded with a browser. Downloads made here aren't quarantined.
+#
+# ZED_BUNDLE_PATH installs a local Zed-<arch>.zip or zed-linux-<arch>.tar.gz instead.
+
+repository="ffarall/zed"
+
+main() {
+    platform="$(uname -s)"
+    arch="$(uname -m)"
+    if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
+        temp="$(mktemp -d "$TMPDIR/zed-XXXXXX")"
+    else
+        temp="$(mktemp -d "/tmp/zed-XXXXXX")"
+    fi
+    trap 'rm -rf "$temp"' EXIT
+
+    case "$platform-$arch" in
+        Darwin-arm64) platform="macos" arch="aarch64" ;;
+        Darwin-x86_64) platform="macos" arch="x86_64" ;;
+        Linux-x86_64) platform="linux" arch="x86_64" ;;
+        Linux-aarch64 | Linux-arm64) platform="linux" arch="aarch64" ;;
+        *)
+            echo "Unsupported platform or architecture: $platform $arch"
+            exit 1
+            ;;
+    esac
+
+    "$platform"
+
+    if [ "$(command -v zed)" != "$HOME/.local/bin/zed" ]; then
+        echo "To run the fork from your terminal with 'zed', add ~/.local/bin to your PATH."
+    fi
+}
+
+# Copies ZED_BUNDLE_PATH, or downloads the latest release's asset.
+fetch() {
+    asset="$1"
+    if [ -n "${ZED_BUNDLE_PATH:-}" ]; then
+        cp "$ZED_BUNDLE_PATH" "$temp/$asset"
+    elif command -v curl >/dev/null 2>&1; then
+        echo "Downloading $asset from the latest release of $repository"
+        curl -fL --progress-bar -o "$temp/$asset" "https://github.com/$repository/releases/latest/download/$asset"
+    elif command -v wget >/dev/null 2>&1; then
+        echo "Downloading $asset from the latest release of $repository"
+        wget -O "$temp/$asset" "https://github.com/$repository/releases/latest/download/$asset"
+    else
+        echo "Could not find 'curl' or 'wget' in your PATH"
+        exit 1
+    fi
+}
+
+macos() {
+    fetch "Zed-$arch.zip"
+    ditto -x -k "$temp/Zed-$arch.zip" "$temp"
+    # A bundle downloaded with a browser is quarantined, which makes macOS refuse to open it.
+    xattr -dr com.apple.quarantine "$temp/Zed.app" 2>/dev/null || true
+
+    app="$HOME/Applications/Zed.app"
+    was_running=false
+    if pgrep -f "$app/Contents/MacOS/zed" >/dev/null 2>&1; then
+        was_running=true
+    fi
+
+    mkdir -p "$HOME/Applications"
+    rm -rf "$app"
+    ditto "$temp/Zed.app" "$app"
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$app/Contents/MacOS/cli" "$HOME/.local/bin/zed"
+    echo "Installed $app"
+    if [ "$was_running" = true ]; then
+        echo "Quit and reopen Zed to use the new version."
+    fi
+}
+
+linux() {
+    fetch "zed-linux-$arch.tar.gz"
+
+    # Releases are built on the dev channel, whose app directory and ID have a "-dev" suffix.
+    app="$HOME/.local/zed-dev.app"
+    appid="dev.zed.Zed-Dev"
+    rm -rf "$app"
+    mkdir -p "$app"
+    tar -xzf "$temp/zed-linux-$arch.tar.gz" -C "$HOME/.local/"
+
+    zed_editor="$app/libexec/zed-editor"
+    if [ -f "$zed_editor" ] && command -v ldd >/dev/null 2>&1; then
+        missing="$(ldd "$zed_editor" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p')"
+        if [ -n "$missing" ]; then
+            echo "Warning: your system is missing libraries that Zed needs:"
+            echo "$missing" | sed 's/^/    /'
+            echo "Install them with your package manager, or Zed will fail to start."
+        fi
+    fi
+
+    mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"
+    ln -sf "$app/bin/zed" "$HOME/.local/bin/zed"
+
+    desktop_file_path="$HOME/.local/share/applications/${appid}.desktop"
+    cp "$app/share/applications/${appid}.desktop" "$desktop_file_path"
+    sed -i "s|Icon=zed|Icon=$app/share/icons/hicolor/512x512/apps/zed.png|g" "$desktop_file_path"
+    sed -i "s|Exec=zed|Exec=$app/bin/zed|g" "$desktop_file_path"
+    echo "Installed $app"
+}
+
+main "$@"

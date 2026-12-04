@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+
+# Builds the fork as a macOS app named Zed.app. With --install, installs it to
+# ~/Applications, where tools that look for Zed.app (like T3 Code's "Open in Zed") find it
+# before an official Zed in /Applications. Otherwise, zips it for a release.
+#
+# Unlike script/bundle-mac, it builds for the host without .cargo/bundle-config.toml, so it
+# reuses the cache of `cargo build --release -p zed --features gpui_platform/runtime_shaders`,
+# and compiles shaders at runtime, so it doesn't need Xcode's Metal toolchain. The fork has no
+# Apple Developer ID, so the app is signed ad hoc.
+
+set -euo pipefail
+
+install=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install) install=true ;;
+        -h | --help)
+            echo "Usage: ${0##*/} [--install]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+cd "$(dirname "$0")/../.."
+
+channel=$(<crates/zed/RELEASE_CHANNEL)
+target_dir="${CARGO_TARGET_DIR:-target}/release"
+case "$(uname -m)" in
+    arm64) arch="aarch64" ;;
+    x86_64) arch="x86_64" ;;
+    *)
+        echo "Unsupported architecture $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+export ZED_BUNDLE=true
+export CARGO_BUNDLE_SKIP_BUILD=true
+
+if [[ "$(cargo -q bundle --help 2>&1 | head -n 1 || true)" != "cargo-bundle v0.6.1-zed" ]]; then
+    cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
+fi
+
+cargo build --release --package zed --features gpui_platform/runtime_shaders
+# A separate invocation, so that the CLI's dependencies don't change the features zed is built
+# with, which would rebuild it.
+cargo build --release --package cli
+
+echo "Creating application bundle"
+cp crates/zed/Cargo.toml crates/zed/Cargo.toml.backup
+trap 'mv crates/zed/Cargo.toml.backup crates/zed/Cargo.toml' EXIT
+sed -i '' "s/package.metadata.bundle-${channel}/package.metadata.bundle/" crates/zed/Cargo.toml
+bundled_app=$(cd crates/zed && cargo bundle --release --select-workspace-root | xargs)
+mv crates/zed/Cargo.toml.backup crates/zed/Cargo.toml
+trap - EXIT
+
+app_path="${target_dir}/bundle/Zed.app"
+rm -rf "$app_path"
+mv "$bundled_app" "$app_path"
+
+cp crates/zed/resources/Document.icns "${app_path}/Contents/Resources/Document.icns"
+cp "${target_dir}/zed" "${app_path}/Contents/MacOS/zed"
+cp "${target_dir}/cli" "${app_path}/Contents/MacOS/cli"
+cp "crates/zed/contents/${channel}/embedded.provisionprofile" "${app_path}/Contents/"
+if [[ "$install" == false ]]; then
+    strip -x "${app_path}/Contents/MacOS/zed" "${app_path}/Contents/MacOS/cli"
+fi
+
+# A ZED_BUNDLE build runs the git binary bundled next to it. The version and checksums are read
+# from script/bundle-mac, so they follow upstream's updates.
+eval "$(grep -E '^GIT_(VERSION|VERSION_SHA|ARM64_SHA256|X64_SHA256)=' script/bundle-mac)"
+if [[ "$arch" == "aarch64" ]]; then
+    git_archive="dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-arm64.tar.gz"
+    git_sha256="$GIT_ARM64_SHA256"
+else
+    git_archive="dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-x64.tar.gz"
+    git_sha256="$GIT_X64_SHA256"
+fi
+git_temp_dir=$(mktemp -d)
+curl --silent --fail --location --output "${git_temp_dir}/git.tar.gz" \
+    "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/${git_archive}"
+if [[ "$(shasum --algorithm 256 "${git_temp_dir}/git.tar.gz" | cut -d ' ' -f 1)" != "$git_sha256" ]]; then
+    echo "SHA-256 mismatch for ${git_archive}" >&2
+    exit 1
+fi
+tar -xz -C "$git_temp_dir" -f "${git_temp_dir}/git.tar.gz" bin/git
+mv "${git_temp_dir}/bin/git" "${app_path}/Contents/MacOS/git"
+rm -rf "$git_temp_dir"
+
+# Associated domains need a Developer ID, so like script/bundle-mac's unsigned builds, the app
+# is signed without them.
+sed '/com.apple.developer.associated-domains/,+1d' crates/zed/resources/zed.entitlements \
+    >"${app_path}/Contents/Resources/zed.entitlements"
+codesign --force --deep --entitlements "${app_path}/Contents/Resources/zed.entitlements" \
+    --sign - "$app_path"
+
+archive="${target_dir}/Zed-${arch}.zip"
+rm -f "$archive"
+ditto -c -k --keepParent "$app_path" "$archive"
+echo "Created $archive"
+
+if [[ "$install" == true ]]; then
+    ZED_BUNDLE_PATH="$archive" script/fork/install
+fi

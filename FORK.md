@@ -119,6 +119,14 @@ Importing VS Code settings also imports `githubPullRequests.queries`. The `pull_
 - Dev builds use their own icon, a Zed mark on an indigo grid with a green pull request badge, so they're easy to tell apart from the official app.
 - When the `zed` binary runs outside an app bundle (for example `cargo run` or `target/release/zed`), it sets its release channel's icon at startup, so the macOS Dock no longer shows a generic executable icon.
 
+## Releases and installing
+
+- Every push to `main` that changes more than Markdown files builds the fork for macOS (Apple silicon) and Linux (x86_64) and publishes them as a GitHub release (`.github/workflows/fork_release.yml`).
+- `curl -fsSL https://raw.githubusercontent.com/ffarall/zed/main/script/fork/install | sh` installs or updates the fork from the latest release: on macOS as `~/Applications/Zed.app`, on Linux in `~/.local`. Tools that look for `Zed.app`, like T3 Code's "Open in Zed", find it before an official Zed in `/Applications`.
+- `script/fork/bundle-mac --install` builds and installs the macOS app from a local checkout, reusing the cache of `cargo build --release -p zed --features gpui_platform/runtime_shaders`.
+- Releases are built on the dev channel, so the app is identified as "Zed Dev", keeps its own history of projects and never auto-updates to an official release. They aren't signed with an Apple Developer ID, so macOS refuses to open them after a browser download.
+- `FORK_MAINTENANCE.md` describes the weekly upstream sync, the manual test plan run after it, and the releases.
+
 ## Development
 
 - `cargo test -p github_pull_requests` runs against an in-memory fake of the GitHub APIs (`crates/github_pull_requests/src/fake_github.rs`) backed by a real git repository. Live tests against github.com are marked `#[ignore]`. The write test needs a throwaway repository in `GITHUB_SANDBOX_REPO`.
@@ -129,7 +137,7 @@ Importing VS Code settings also imports `githubPullRequests.queries`. The `pull_
 
 ## Upstream files the fork changes
 
-These are the places where merges from upstream can conflict. The `crates/github_pull_requests` crate is new and only exists in the fork.
+These are the places where merges from upstream can conflict. The `crates/github_pull_requests` crate, `script/fork/`, `.github/workflows/fork_release.yml` and `FORK_MAINTENANCE.md` are new and only exist in the fork.
 
 | Files | Change |
 | --- | --- |
