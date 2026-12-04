@@ -11,6 +11,8 @@ This is a fork of [zed-industries/zed](https://github.com/zed-industries/zed) th
 - A comments panel that lists a pull request's review threads by file and jumps to them in the diff.
 - The same file diffs from the git panel, plus an "Open Changes" button on editors of files with uncommitted changes.
 
+Releases for macOS and Linux, built whenever `main` changes, install with `curl -fsSL https://raw.githubusercontent.com/ffarall/zed/main/script/fork/install | sh`.
+
 Everything else follows upstream. See [FORK.md](./FORK.md) for the full list of differences.
 
 ---
