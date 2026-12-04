@@ -6,7 +6,7 @@ use multi_buffer::{MultiBufferRow, ToPoint as _};
 use pretty_assertions::assert_eq;
 use project::{FakeFs, Project};
 use serde_json::json;
-use settings::{DiffViewStyle, SettingsStore};
+use settings::{DiffViewStyle, PullRequestQueryContent, SettingsStore};
 use util::path;
 use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
@@ -200,16 +200,44 @@ async fn test_panel_lists_pull_requests(cx: &mut TestAppContext) {
         categories(&panel, cx),
         vec![
             ("Local Pull Request Branches".to_string(), vec![42]),
-            ("Waiting For My Review".to_string(), vec![42]),
-            ("Assigned To Me".to_string(), vec![]),
-            ("Created By Me".to_string(), vec![43]),
             ("All Open".to_string(), vec![]),
         ]
     );
 
-    panel.update(cx, |panel, cx| panel.toggle_category(4, cx));
+    panel.update(cx, |panel, cx| panel.toggle_category(1, cx));
     cx.run_until_parked();
-    assert_eq!(categories(&panel, cx)[4].1, vec![42, 43]);
+    assert_eq!(categories(&panel, cx)[1].1, vec![42, 43]);
+
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.pull_requests.get_or_insert_default().queries = Some(vec![
+                    PullRequestQueryContent {
+                        label: "Waiting For My Review".into(),
+                        query: "is:open review-requested:${user}".into(),
+                    },
+                    PullRequestQueryContent {
+                        label: "Assigned To Me".into(),
+                        query: "is:open assignee:${user}".into(),
+                    },
+                    PullRequestQueryContent {
+                        label: "Created By Me".into(),
+                        query: "is:open author:${user}".into(),
+                    },
+                ]);
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        categories(&panel, cx),
+        vec![
+            ("Local Pull Request Branches".to_string(), vec![42]),
+            ("Waiting For My Review".to_string(), vec![42]),
+            ("Assigned To Me".to_string(), vec![]),
+            ("Created By Me".to_string(), vec![43]),
+        ]
+    );
 
     let store = store(&workspace, cx);
     store.read_with(cx, |store, _| {
