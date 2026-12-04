@@ -1,3 +1,10 @@
+# Fork documentation
+
+This repository is a fork of [zed-industries/zed](https://github.com/zed-industries/zed). `FORK.md` describes every difference from upstream, and the "About this fork" section at the start of `README.md` summarizes them.
+
+* Keep both up to date in the same PR as the change. Whenever a change adds, removes or alters something that differs from upstream (features, settings or their defaults, actions, public APIs, assets, or the list of upstream files the fork touches), update `FORK.md`, and update the README summary if it no longer matches.
+* When merging upstream into the fork, update the upstream commit `FORK.md` says the fork is based on, and remove or rewrite entries that upstream has adopted or made obsolete.
+
 # Rust coding guidelines
 
 * Prioritize code correctness and clarity. Speed and efficiency are secondary priorities unless otherwise specified.
