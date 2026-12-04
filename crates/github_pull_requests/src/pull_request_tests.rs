@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use credentials_provider::test_support::FakeCredentialsProvider;
 use gpui::{AppContext as _, BorrowAppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -8,7 +8,7 @@ use project::{FakeFs, Project};
 use serde_json::json;
 use settings::{DiffViewStyle, SettingsStore};
 use util::path;
-use workspace::{MultiWorkspace, Workspace};
+use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
 use crate::{
     api::{DiffSide, PullRequestState, RepositoryName, ReviewDecision, ReviewEvent, ViewedState},
@@ -1232,6 +1232,90 @@ async fn test_apply_suggestion(cx: &mut TestAppContext) {
         Some("            timeout: Duration::from_secs(20),")
     );
     assert_eq!(text.lines().count(), CLIENT_HEAD.lines().count());
+}
+
+#[gpui::test]
+async fn test_checked_out_diff_edits_working_copy(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("retry-logic", cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let client_path = path!("/project/src/client.rs");
+    let project_buffer = project
+        .update(cx, |project, cx| {
+            let project_path = project
+                .find_project_path(client_path, cx)
+                .expect("client.rs is in the project");
+            project.open_buffer(project_path, cx)
+        })
+        .await
+        .unwrap();
+    let hunk_count = |diff: &Entity<PullRequestDiff>, cx: &mut VisualTestContext| {
+        diff.read_with(cx, |diff, cx| {
+            let loaded = &diff.files[0];
+            let buffer = loaded.buffer.read(cx).text_snapshot();
+            loaded.diff.read(cx).snapshot(cx).hunks(&buffer).count()
+        })
+    };
+
+    // The checked out pull request's files are the project's buffers.
+    let diff = open_file_diff(&workspace, "src/client.rs", true, cx);
+    diff.read_with(cx, |diff, cx| {
+        assert!(!diff.rhs_editor(cx).read(cx).read_only(cx));
+        assert!(diff.files[0].is_working_copy);
+        assert_eq!(diff.files[0].buffer, project_buffer);
+    });
+    assert_eq!(tabs(&workspace, cx), vec![("client.rs (#42)".into(), true)]);
+    let original_hunk_count = hunk_count(&diff, cx);
+
+    // Editing keeps the tab open and updates the diff against the merge base.
+    let rhs_editor = diff.read_with(cx, |diff, cx| diff.rhs_editor(cx));
+    rhs_editor.update_in(cx, |editor, window, cx| {
+        editor.insert("// Reviewed\n", window, cx)
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        project_buffer
+            .read_with(cx, |buffer, _| buffer.text())
+            .starts_with("// Reviewed\n")
+    );
+    assert!(diff.read_with(cx, |diff, cx| diff.is_dirty(cx)));
+    assert_eq!(
+        tabs(&workspace, cx),
+        vec![("client.rs (#42)".into(), false)]
+    );
+    assert_eq!(hunk_count(&diff, cx), original_hunk_count + 1);
+
+    // Saving the diff saves the file.
+    diff.update_in(cx, |diff, window, cx| {
+        diff.save(SaveOptions::default(), project.clone(), window, cx)
+    })
+    .await
+    .unwrap();
+    let fs = project.read_with(cx, |project, _| project.fs().clone());
+    assert!(
+        fs.load(Path::new(client_path))
+            .await
+            .unwrap()
+            .starts_with("// Reviewed\n")
+    );
+    assert!(!diff.read_with(cx, |diff, cx| diff.is_dirty(cx)));
+
+    // Once another branch is checked out, the pull request's version is shown read-only.
+    github.update_pull_request(42, |pull_request| {
+        pull_request.head_ref_name = "something-else".into()
+    });
+    store(&workspace, cx).update(cx, |store, cx| {
+        store.refresh_current_branch_pull_request(cx)
+    });
+    cx.run_until_parked();
+    diff.read_with(cx, |diff, cx| {
+        assert!(diff.rhs_editor(cx).read(cx).read_only(cx));
+        assert!(!diff.files[0].is_working_copy);
+        assert_eq!(diff.files[0].buffer.read(cx).text(), CLIENT_HEAD);
+    });
+    assert_eq!(hunk_count(&diff, cx), original_hunk_count);
 }
 
 #[test]
