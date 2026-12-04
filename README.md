@@ -2,6 +2,18 @@
 > Remove this line to confirm you've reviewed this PR before submitting.
 # Zed
 
+### About this fork
+
+This is a fork of [zed-industries/zed](https://github.com/zed-industries/zed) that adds a GitHub pull request workflow inspired by VS Code's GitHub Pull Requests extension:
+
+- A pull requests panel to browse, check out, review, comment on, create and merge pull requests without leaving the editor.
+- Diffs that show whole files side by side, one file per tab, with Viewed checkboxes and a folder tree of changed files.
+- The same file diffs from the git panel, plus an "Open Changes" button on editors of files with uncommitted changes.
+
+Everything else follows upstream. See [FORK.md](./FORK.md) for the full list of differences.
+
+---
+
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
 
