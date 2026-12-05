@@ -2,7 +2,7 @@
 
 This repository is a fork of [zed-industries/zed](https://github.com/zed-industries/zed). It adds a GitHub pull request review workflow modelled on VS Code's GitHub Pull Requests extension, and makes the git panel open diffs the same way. Everything not listed here behaves like upstream.
 
-The fork is based on upstream `main` at [`f6b2faf8e9`](https://github.com/zed-industries/zed/commit/f6b2faf8e992b85ded26be61797fd3e86beacaf8) (2026-12-04).
+The fork is based on upstream `main` at [`1a851b9fd3`](https://github.com/zed-industries/zed/commit/1a851b9fd32756e5652e08bbdf3677bc96ee58c0) (2026-12-04).
 
 ## GitHub pull requests
 
