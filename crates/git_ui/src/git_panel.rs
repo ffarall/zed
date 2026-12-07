@@ -13391,6 +13391,44 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_previewing_file_diff_of_previously_edited_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (project, workspace, panel, mut cx) = setup_git_panel_with_modified_files(cx).await;
+
+        // Like a file edited and saved in a regular editor before its diff is opened.
+        let project_path = project.read_with(&cx, |project, cx| {
+            project
+                .find_project_path(Path::new(path!("/project/b.rs")), cx)
+                .expect("the file should be in the project")
+        });
+        let buffer = project
+            .update(&mut cx, |project, cx| project.open_buffer(project_path, cx))
+            .await
+            .expect("the file should open");
+        buffer.update(&mut cx, |buffer, cx| {
+            buffer.edit([(0..0, "edited ")], None, cx);
+        });
+        project
+            .update(&mut cx, |project, cx| {
+                project.save_buffer(buffer.clone(), cx)
+            })
+            .await
+            .expect("the file should save");
+        cx.run_until_parked();
+
+        click_entry(&panel, "a.rs", false, &mut cx);
+        cx.run_until_parked();
+        click_entry(&panel, "b.rs", false, &mut cx);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx), [("b.rs".into(), true)]);
+
+        // Changes to what the diff shows, rather than to the file, keep the preview.
+        cx.dispatch_action(editor::ToggleSplitDiff);
+        cx.run_until_parked();
+        assert_eq!(file_diff_tabs(&workspace, &cx), [("b.rs".into(), true)]);
+    }
+
+    #[gpui::test]
     async fn test_open_uncommitted_changes_in_pane(cx: &mut TestAppContext) {
         init_test(cx);
         let (project, workspace, _, mut cx) = setup_git_panel_with_modified_files(cx).await;

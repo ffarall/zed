@@ -155,6 +155,17 @@ impl SoloDiffView {
                     .unwrap_or_else(|| workspace.active_pane().clone());
                 let destination_index = allow_preview
                     .then(|| {
+                        // Edits made before the diff was opened, such as in another editor,
+                        // shouldn't turn the preview into a regular tab.
+                        let multibuffer = view
+                            .read(cx)
+                            .editor
+                            .read(cx)
+                            .rhs_editor()
+                            .read(cx)
+                            .buffer()
+                            .clone();
+                        multibuffer.update(cx, |multibuffer, cx| multibuffer.refresh_preview(cx));
                         pane.update(cx, |pane, cx| {
                             pane.replace_preview_item_id(view.entity_id(), window, cx)
                         })
