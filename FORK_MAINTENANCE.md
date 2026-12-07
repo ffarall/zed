@@ -39,6 +39,7 @@ These tests cover every feature in `FORK.md`. They run in a release build of the
   2. On a branch `test-plan`, change lines in all three files, add `src/util/numbers.rs`, and open the pull request.
   3. Add review comments on the pull request's lines: an unresolved thread on `src/lib.rs`, a thread on `src/util/strings.rs` with a reply that you then resolve, and a thread on `docs/guide.md`.
   4. Push another commit to `test-plan` that rewrites the lines of the `docs/guide.md` thread, so that GitHub marks it as outdated.
+  5. Commit `.github/workflows/check.yml` to `test-plan`, with a job that runs on `pull_request` and succeeds, so that the pull request has a check. If the pull request already exists without checks, add this to it.
 - **Project.** Clone the sandbox repository and open it in the fork: `target/release/zed <clone>`.
 - **No GPU.** On a machine without a GPU, install Mesa's Vulkan drivers (`mesa-vulkan-drivers` on Ubuntu) and set `ZED_ALLOW_EMULATED_GPU=1`.
 - **Cleanup.** Delete comments and replies the tests add, and restore threads and Viewed checkboxes to how they were, so the next run starts from the same state.
@@ -58,7 +59,7 @@ The command palette runs actions by name, for example "pull requests: toggle foc
 
 1. Click `src/lib.rs` in the panel. A tab named `lib.rs (#<number>)` opens with an italic title, showing the whole file side by side, with change markers in the scrollbar.
 2. Click `docs/guide.md`. It replaces the previous tab. Double-click it: its title is no longer italic, and clicking another file opens a second tab.
-3. Click "All Changes". One view shows every changed file, scrolled to the current one.
+3. Click "All Changes" in the toolbar of the active file's diff. One view shows every changed file, scrolled to that file. The panel's "All Changes" entry opens the same view at the top.
 4. Toggle Unified/Split. The diff switches between the unified and side-by-side layouts.
 5. The unresolved thread is shown at its line on the right side. Reply to it. The reply appears inline and on GitHub.
 6. Resolve the thread, then unresolve it. Both are reflected on GitHub.
@@ -92,7 +93,7 @@ The command palette runs actions by name, for example "pull requests: toggle foc
 
 ### Git panel
 
-1. Change two files in the project without committing.
+1. Change two files in the project and save them, without committing. Edit them in the fork rather than from a shell, since the next step checks that a file edited before its diff opens still opens as a preview.
 2. Click one of them in the git panel. Its file diff opens in a preview tab with an italic title, showing the whole file. Click the other. It replaces the preview.
 3. Double-click a file. The tab is kept.
 4. Type in a preview file diff. The tab is kept.
