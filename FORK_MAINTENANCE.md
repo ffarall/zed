@@ -128,10 +128,9 @@ When reviewing a sync, these results replace running the checks again on another
 
 `.github/workflows/fork_release.yml` runs on every push to `main` that changes more than Markdown files, such as merging the weekly sync:
 
-- A macOS runner builds `Zed-aarch64.zip` with `script/fork/bundle-mac`.
+- An Intel macOS runner builds the Apple silicon app, `Zed-aarch64.zip`, with `script/fork/bundle-mac --target aarch64-apple-darwin`, which cross-compiles it like upstream's `script/bundle-mac`. GitHub's free Apple silicon runners are often unavailable, and jobs waiting for one are cancelled after 15 minutes.
 - A Linux runner builds `zed-linux-x86_64.tar.gz` with `script/bundle-linux`.
 - Both are published as a GitHub release tagged `v<version>-fork.<date>.<run>` and marked as the latest.
-- When no Apple silicon runner is available, GitHub cancels the macOS job after 15 minutes, with the annotation "The job was not acquired by Runner of type hosted", and no release is published. Rerun the failed jobs of the run (`gh run rerun <run> --failed`) until one is.
 
 To install or update the fork from the latest release on macOS or Linux, run:
 
@@ -139,6 +138,6 @@ To install or update the fork from the latest release on macOS or Linux, run:
 curl -fsSL https://raw.githubusercontent.com/ffarall/zed/main/script/fork/install | sh
 ```
 
-`script/fork/bundle-mac --install` builds and installs the fork from a local checkout instead.
+`script/fork/bundle-mac --install` builds and installs the fork from a local checkout instead. It builds for the Mac it runs on into `target/release`, unless `--target` names another architecture.
 
 The fork is built on upstream's dev channel. On macOS, its bundle is named `Zed.app` but it's identified as "Zed Dev". It shares your settings with official Zed, but keeps its own history of projects, and it never auto-updates to an official Zed release. The fork has no Apple Developer ID, so its app is signed ad hoc, and macOS refuses to open it after a browser download. The install script downloads it without quarantining it.

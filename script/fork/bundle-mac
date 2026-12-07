@@ -4,19 +4,31 @@
 # ~/Applications, where tools that look for Zed.app (like T3 Code's "Open in Zed") find it
 # before an official Zed in /Applications. Otherwise, zips it for a release.
 #
-# Unlike script/bundle-mac, it builds for the host without .cargo/bundle-config.toml, so it
-# reuses the cache of `cargo build --release -p zed --features gpui_platform/runtime_shaders`,
-# and compiles shaders at runtime, so it doesn't need Xcode's Metal toolchain. The fork has no
-# Apple Developer ID, so the app is signed ad hoc.
+# Unlike script/bundle-mac, it builds without .cargo/bundle-config.toml, and by default for the
+# host into target/release, so it reuses the cache of
+# `cargo build --release -p zed --features gpui_platform/runtime_shaders`. With --target, it
+# cross-compiles like script/bundle-mac, into target/<target>/release, which is how releases
+# build the Apple silicon app on an Intel runner. It compiles shaders at runtime, so it doesn't
+# need Xcode's Metal toolchain. The fork has no Apple Developer ID, so the app is signed ad hoc.
 
 set -euo pipefail
 
 install=false
+target_triple=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --install) install=true ;;
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "--target needs a target, such as aarch64-apple-darwin" >&2
+                exit 1
+            fi
+            target_triple="$2"
+            shift
+            ;;
+        --target=*) target_triple="${1#--target=}" ;;
         -h | --help)
-            echo "Usage: ${0##*/} [--install]"
+            echo "Usage: ${0##*/} [--install] [--target aarch64-apple-darwin|x86_64-apple-darwin]"
             exit 0
             ;;
         *)
@@ -30,15 +42,29 @@ done
 cd "$(dirname "$0")/../.."
 
 channel=$(<crates/zed/RELEASE_CHANNEL)
-target_dir="${CARGO_TARGET_DIR:-target}/release"
-case "$(uname -m)" in
-    arm64) arch="aarch64" ;;
-    x86_64) arch="x86_64" ;;
-    *)
-        echo "Unsupported architecture $(uname -m)" >&2
-        exit 1
-        ;;
-esac
+if [[ -n "$target_triple" ]]; then
+    case "$target_triple" in
+        aarch64-apple-darwin) arch="aarch64" ;;
+        x86_64-apple-darwin) arch="x86_64" ;;
+        *)
+            echo "Unsupported target $target_triple" >&2
+            exit 1
+            ;;
+    esac
+    target_dir="${CARGO_TARGET_DIR:-target}/${target_triple}/release"
+    target_args=(--target "$target_triple")
+else
+    target_dir="${CARGO_TARGET_DIR:-target}/release"
+    target_args=()
+    case "$(uname -m)" in
+        arm64) arch="aarch64" ;;
+        x86_64) arch="x86_64" ;;
+        *)
+            echo "Unsupported architecture $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 export ZED_BUNDLE=true
 export CARGO_BUNDLE_SKIP_BUILD=true
@@ -47,16 +73,23 @@ if [[ "$(cargo -q bundle --help 2>&1 | head -n 1 || true)" != "cargo-bundle v0.6
     cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
 fi
 
-cargo build --release --package zed --features gpui_platform/runtime_shaders
+if [[ -n "$target_triple" ]]; then
+    rustup target add "$target_triple"
+fi
+
+# The expansion of target_args works with an empty array under `set -u` in macOS's bash 3.2.
+cargo build --release ${target_args[@]+"${target_args[@]}"} --package zed \
+    --features gpui_platform/runtime_shaders
 # A separate invocation, so that the CLI's dependencies don't change the features zed is built
 # with, which would rebuild it.
-cargo build --release --package cli
+cargo build --release ${target_args[@]+"${target_args[@]}"} --package cli
 
 echo "Creating application bundle"
 cp crates/zed/Cargo.toml crates/zed/Cargo.toml.backup
 trap 'mv crates/zed/Cargo.toml.backup crates/zed/Cargo.toml' EXIT
 sed -i '' "s/package.metadata.bundle-${channel}/package.metadata.bundle/" crates/zed/Cargo.toml
-bundled_app=$(cd crates/zed && cargo bundle --release --select-workspace-root | xargs)
+bundled_app=$(cd crates/zed &&
+    cargo bundle --release ${target_args[@]+"${target_args[@]}"} --select-workspace-root | xargs)
 mv crates/zed/Cargo.toml.backup crates/zed/Cargo.toml
 trap - EXIT
 
@@ -72,8 +105,9 @@ if [[ "$install" == false ]]; then
     strip -x "${app_path}/Contents/MacOS/zed" "${app_path}/Contents/MacOS/cli"
 fi
 
-# A ZED_BUNDLE build runs the git binary bundled next to it. The version and checksums are read
-# from script/bundle-mac, so they follow upstream's updates.
+# A ZED_BUNDLE build runs the git binary bundled next to it, so it's downloaded for the app's
+# architecture rather than the host's. The version and checksums are read from script/bundle-mac,
+# so they follow upstream's updates.
 eval "$(grep -E '^GIT_(VERSION|VERSION_SHA|ARM64_SHA256|X64_SHA256)=' script/bundle-mac)"
 if [[ "$arch" == "aarch64" ]]; then
     git_archive="dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-arm64.tar.gz"
