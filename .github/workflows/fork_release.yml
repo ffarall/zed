@@ -33,17 +33,29 @@ env:
 jobs:
   bundle_mac:
     if: github.repository == 'ffarall/zed'
-    runs-on: macos-26
+    # GitHub's free Apple silicon runners are often unavailable, and jobs waiting for one are
+    # cancelled after 15 minutes, so the Apple silicon app is cross-compiled on an Intel runner.
+    runs-on: macos-15-intel
     timeout-minutes: 300
     steps:
     - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
     - name: Show free disk space
       run: df -h .
-    - run: script/fork/bundle-mac
+    - run: script/fork/bundle-mac --target aarch64-apple-darwin
+    - name: Check that the app's binaries are built for Apple silicon
+      run: |
+        for binary in zed cli git; do
+          path="target/aarch64-apple-darwin/release/bundle/Zed.app/Contents/MacOS/$binary"
+          file "$path"
+          if [[ "$(lipo -archs "$path")" != "arm64" ]]; then
+            echo "$binary isn't an arm64 binary" >&2
+            exit 1
+          fi
+        done
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: Zed-aarch64.zip
-        path: target/release/Zed-aarch64.zip
+        path: target/aarch64-apple-darwin/release/Zed-aarch64.zip
         if-no-files-found: error
 
   bundle_linux:

@@ -121,9 +121,9 @@ Importing VS Code settings also imports `githubPullRequests.queries`. The `pull_
 
 ## Releases and installing
 
-- Every push to `main` that changes more than Markdown files builds the fork for macOS (Apple silicon) and Linux (x86_64) and publishes them as a GitHub release (`.github/workflows/fork_release.yml`).
+- Every push to `main` that changes more than Markdown files builds the fork for macOS (Apple silicon, cross-compiled on an Intel runner) and Linux (x86_64) and publishes them as a GitHub release (`.github/workflows/fork_release.yml`).
 - `curl -fsSL https://raw.githubusercontent.com/ffarall/zed/main/script/fork/install | sh` installs or updates the fork from the latest release: on macOS as `~/Applications/Zed.app`, on Linux in `~/.local`. Tools that look for `Zed.app`, like T3 Code's "Open in Zed", find it before an official Zed in `/Applications`.
-- `script/fork/bundle-mac --install` builds and installs the macOS app from a local checkout, reusing the cache of `cargo build --release -p zed --features gpui_platform/runtime_shaders`.
+- `script/fork/bundle-mac --install` builds and installs the macOS app from a local checkout, reusing the cache of `cargo build --release -p zed --features gpui_platform/runtime_shaders`. `--target aarch64-apple-darwin` or `--target x86_64-apple-darwin` cross-compiles it instead, into `target/<target>/release`.
 - Releases are built on the dev channel, so the app is identified as "Zed Dev", keeps its own history of projects and never auto-updates to an official release. They aren't signed with an Apple Developer ID, so macOS refuses to open them after a browser download.
 - `FORK_MAINTENANCE.md` describes the weekly upstream sync, the manual test plan run after it, and the releases.
 
