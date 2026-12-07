@@ -118,7 +118,7 @@ The command palette runs actions by name, for example "pull requests: toggle foc
 
 - `tests_linux` runs the tests from step 5 of the sync, with warnings denied as in upstream's checks.
 - `clippy_linux` runs clippy from step 5.
-- `build_mac` builds the app and the visual test runner, which only builds on macOS, then runs the `git` and `pull_requests` visual tests. Their screenshots are uploaded as the `visual-tests` artifact of the run, to review the UI without building the fork.
+- `build_mac` builds the app and the visual test runner, which only builds on macOS, then runs the `git` and `pull_requests` visual tests. Their screenshots are uploaded as the `visual-tests` artifact of the run, to review the UI without building the fork. It runs on an Intel runner, because GitHub's free Apple silicon runners are often unavailable. Rendering the screenshots depends on the runner supporting Metal, so if that step fails, the check still passes; its log shows why.
 
 Upstream's own checks skip themselves on the fork, so they show as skipped.
 
@@ -131,6 +131,7 @@ When reviewing a sync, these results replace running the checks again on another
 - A macOS runner builds `Zed-aarch64.zip` with `script/fork/bundle-mac`.
 - A Linux runner builds `zed-linux-x86_64.tar.gz` with `script/bundle-linux`.
 - Both are published as a GitHub release tagged `v<version>-fork.<date>.<run>` and marked as the latest.
+- When no Apple silicon runner is available, GitHub cancels the macOS job after 15 minutes, with the annotation "The job was not acquired by Runner of type hosted", and no release is published. Rerun the failed jobs of the run (`gh run rerun <run> --failed`) until one is.
 
 To install or update the fork from the latest release on macOS or Linux, run:
 
