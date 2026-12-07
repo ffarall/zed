@@ -26,6 +26,7 @@ How the fork is kept up to date with upstream, tested, and released. `FORK.md` d
 
      - Improved the fork with the latest upstream changes
      ```
+9. The pull request runs the checks in "Checks on pull requests" below, which take about an hour. If one fails, fix it on the branch and say so in the description. The macOS job's log is the only place that shows errors in code that only builds on macOS.
 
 ## Test plan
 
@@ -110,6 +111,18 @@ The command palette runs actions by name, for example "pull requests: toggle foc
 
 1. The app's Dock icon is the indigo Zed mark with a green pull request badge.
 2. With the fork installed as `~/Applications/Zed.app`, "Open in Zed" in T3 Code opens projects in the fork.
+
+## Checks on pull requests
+
+`.github/workflows/fork_checks.yml` runs on every pull request to `main` that changes more than Markdown files:
+
+- `tests_linux` runs the tests from step 5 of the sync, with warnings denied as in upstream's checks.
+- `clippy_linux` runs clippy from step 5.
+- `build_mac` builds the app and the visual test runner, which only builds on macOS, then runs the `git` and `pull_requests` visual tests. Their screenshots are uploaded as the `visual-tests` artifact of the run, to review the UI without building the fork.
+
+Upstream's own checks skip themselves on the fork, so they show as skipped.
+
+When reviewing a sync, these results replace running the checks again on another machine: read how the merge resolved its conflicts, the agent's report, the test plan's failures and the checks.
 
 ## Releases
 

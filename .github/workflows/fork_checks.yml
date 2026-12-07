@@ -1,0 +1,95 @@
+# Checks the fork's pull requests, such as the weekly upstream sync. Upstream's own checks skip
+# themselves outside zed-industries, and the sync agent runs on Linux, so the macOS job is the
+# only place where the fork's macOS-only code is built before it's merged.
+name: fork_checks
+
+on:
+  pull_request:
+    branches:
+    - main
+    paths-ignore:
+    - '**.md'
+    - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: fork_checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # GitHub's runners have little disk space, and the fork's crashes aren't symbolicated anyway.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+jobs:
+  tests_linux:
+    if: github.repository == 'ffarall/zed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: Deny warnings, like upstream's checks
+      run: |
+        mkdir -p ../.cargo
+        cp .cargo/ci-config.toml ../.cargo/config.toml
+    - run: ./script/linux
+    - run: ./script/download-wasi-sdk
+    - run: cargo test -p github_pull_requests -p git_ui -p editor -p settings -p settings_content -p zed
+
+  clippy_linux:
+    if: github.repository == 'ffarall/zed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - run: ./script/linux
+    - run: ./script/clippy -p github_pull_requests -p git_ui
+
+  build_mac:
+    if: github.repository == 'ffarall/zed'
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+    - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: Deny warnings, like upstream's checks
+      run: |
+        mkdir -p ../.cargo
+        cp .cargo/ci-config.toml ../.cargo/config.toml
+    # Shaders are compiled at runtime, as in releases, since the runner has no Metal toolchain.
+    - name: Build the app and the visual test runner
+      run: cargo build -p zed --bins --features visual-tests,gpui_platform/runtime_shaders
+    # The repository has no baseline images, so the screenshots are saved as baselines rather
+    # than compared, and are uploaded for review.
+    - name: Run the git and pull request visual tests
+      env:
+        UPDATE_BASELINE: 1
+      run: |
+        for scenario in git pull_requests; do
+          VISUAL_TEST_ONLY="$scenario" VISUAL_TEST_OUTPUT_DIR="target/visual_tests/$scenario" \
+            cargo run -p zed --bin zed-visual-test-runner --features visual-tests,gpui_platform/runtime_shaders
+        done
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      if: always()
+      with:
+        name: visual-tests
+        path: target/visual_tests
+        if-no-files-found: warn
