@@ -10,6 +10,7 @@ on:
     paths-ignore:
     - '**.md'
     - 'docs/**'
+    - '.github/workflows/fork_checks.yml'
   workflow_dispatch:
 
 concurrency:

@@ -134,10 +134,11 @@ Importing VS Code settings also imports `githubPullRequests.queries`. The `pull_
   - `pull_requests` renders the pull request UI against the fake GitHub.
   - `pull_requests_live` renders a real pull request (set with `VISUAL_TEST_PULL_REQUEST`) using the GitHub API, read-only.
   - `git` renders the git panel's file tree and a file's diff.
+- Pull requests to `main` run `.github/workflows/fork_checks.yml`, since upstream's checks skip themselves outside zed-industries. On Linux it runs the tests and clippy of the crates the fork changes. On macOS it builds the app and the visual test runner and uploads the `git` and `pull_requests` screenshots.
 
 ## Upstream files the fork changes
 
-These are the places where merges from upstream can conflict. The `crates/github_pull_requests` crate, `script/fork/`, `.github/workflows/fork_release.yml` and `FORK_MAINTENANCE.md` are new and only exist in the fork.
+These are the places where merges from upstream can conflict. The `crates/github_pull_requests` crate, `script/fork/`, `.github/workflows/fork_release.yml`, `.github/workflows/fork_checks.yml` and `FORK_MAINTENANCE.md` are new and only exist in the fork.
 
 | Files | Change |
 | --- | --- |
