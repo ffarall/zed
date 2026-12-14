@@ -43,7 +43,6 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use onboarding::{FIRST_OPEN, show_onboarding_view};
 use project_panel::ProjectPanel;
-use prompt_store::PromptBuilder;
 use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
@@ -506,7 +505,7 @@ fn main() {
         // would otherwise show a generic executable icon in the Dock.
         #[cfg(target_os = "macos")]
         if !is_running_in_app_bundle() {
-            cx.set_app_icon(zed::app_icon_png(release_channel));
+            set_app_icon(zed::app_icon_png(release_channel));
         }
         gpui_tokio::init(cx);
         if let Some(app_commit_sha) = app_commit_sha {
@@ -700,7 +699,6 @@ fn main() {
         web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         snippet_provider::init(cx);
         edit_prediction_registry::init(app_state.client.clone(), app_state.user_store.clone(), cx);
-        let prompt_builder = PromptBuilder::load(app_state.fs.clone(), stdout_is_a_pty(), cx);
         project::AgentRegistryStore::init_global(
             cx,
             app_state.fs.clone(),
@@ -708,7 +706,6 @@ fn main() {
         );
         agent_ui::init(
             app_state.fs.clone(),
-            prompt_builder,
             app_state.languages.clone(),
             is_new_install,
             false,
@@ -2292,6 +2289,25 @@ fn is_running_in_app_bundle() -> bool {
                 .is_some_and(|extension| extension == "app")
         })
     })
+}
+
+#[cfg(target_os = "macos")]
+fn set_app_icon(png_bytes: &[u8]) {
+    use objc2::{AllocAnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main_thread) = MainThreadMarker::new() else {
+        log::error!("the application icon can only be set on the main thread");
+        return;
+    };
+    let data = NSData::with_bytes(png_bytes);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        log::error!("failed to decode the application icon image");
+        return;
+    };
+    let app = NSApplication::sharedApplication(main_thread);
+    unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
 fn load_embedded_fonts(cx: &App) {
