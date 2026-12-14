@@ -2,7 +2,7 @@
 
 This repository is a fork of [zed-industries/zed](https://github.com/zed-industries/zed). It adds a GitHub pull request review workflow modelled on VS Code's GitHub Pull Requests extension, and makes the git panel open diffs the same way. Everything not listed here behaves like upstream.
 
-The fork is based on upstream `main` at [`1a851b9fd3`](https://github.com/zed-industries/zed/commit/1a851b9fd32756e5652e08bbdf3677bc96ee58c0) (2026-12-04).
+The fork is based on upstream `main` at [`3c13985892`](https://github.com/zed-industries/zed/commit/3c13985892fd12d6d262cc60500da974f4240baa) (2026-12-13).
 
 ## GitHub pull requests
 
@@ -111,13 +111,12 @@ Importing VS Code settings also imports `githubPullRequests.queries`. The `pull_
 
 - `Editor::set_diff_review_handler` sends clicks on the gutter comment button to a custom handler instead of the built-in review overlay. While a handler is set, the button is shown regardless of the diff review feature flag and AI settings, and its tooltip reads "Add Comment".
 - `Editor::set_diff_review_row_filter` limits which rows offer the gutter comment button.
-- GPUI's `App::set_app_icon` replaces the app icon shown by the operating system while the app runs. It is only implemented on macOS.
 - `git_ui::has_uncommitted_changes` and `git_ui::open_uncommitted_changes` back the "Open Changes" button.
 
 ## App icon
 
 - Dev builds use their own icon, a Zed mark on an indigo grid with a green pull request badge, so they're easy to tell apart from the official app.
-- When the `zed` binary runs outside an app bundle (for example `cargo run` or `target/release/zed`), it sets its release channel's icon at startup, so the macOS Dock no longer shows a generic executable icon.
+- When the `zed` binary runs outside an app bundle (for example `cargo run` or `target/release/zed`), it sets its release channel's icon at startup through AppKit, so the macOS Dock no longer shows a generic executable icon.
 
 ## Releases and installing
 
@@ -143,12 +142,11 @@ These are the places where merges from upstream can conflict. The `crates/github
 | Files | Change |
 | --- | --- |
 | `README.md`, `AGENTS.md`, `FORK.md` | Fork notice, this document, and the rule to keep them up to date |
-| `Cargo.toml`, `Cargo.lock`, `crates/zed/Cargo.toml` | The `github_pull_requests` crate |
+| `Cargo.toml`, `Cargo.lock`, `crates/zed/Cargo.toml` | The `github_pull_requests` crate, and the `objc2` and `objc2-app-kit` dependencies that set the app icon on macOS |
 | `assets/settings/default.json`, `crates/settings_content/src/settings_content.rs`, `docs/src/reference/all-settings.md` | `pull_requests` settings and the new `entry_primary_click_action` default |
 | `crates/settings/src/vscode_import.rs` | Importing `githubPullRequests.queries` |
 | `crates/editor/src/config.rs`, `editor.rs`, `element.rs`, `element/mouse.rs`, `git.rs` | Diff review handler and row filter |
 | `crates/git_ui/src/git_panel.rs`, `git_ui.rs`, `solo_diff_view.rs` | File diff preview tabs and the "Open Changes" button |
-| `crates/gpui/src/app.rs`, `crates/gpui/src/platform.rs`, `crates/gpui_macos/src/platform.rs` | `App::set_app_icon` |
 | `crates/zed/src/main.rs`, `crates/zed/src/zed.rs` | Registering the pull requests and comments panels and the status item, and setting the app icon |
 | `crates/zed/src/zed/quick_action_bar.rs` | The "Open Changes" button |
 | `crates/zed/src/visual_test_runner.rs` | Pull request and git visual test scenarios |
