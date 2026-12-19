@@ -67,6 +67,7 @@ The command palette runs actions by name, for example "pull requests: toggle foc
 7. Hover a line inside a hunk. The gutter offers "Add Comment". On a line more than three lines away from any hunk, it doesn't.
 8. Start a comment and add it to a pending review. The draft is shown inline as pending. Click "Discard Pending Review".
 9. Run "pull requests: go to next thread" and "pull requests: go to next file" repeatedly. They move forward and stop at the last item without wrapping.
+10. In `src/lib.rs`'s diff, click the ↓ button in the toolbar repeatedly. The cursor moves to each change in turn and stops at the last one. ↑ moves back.
 
 ### Overview tab
 

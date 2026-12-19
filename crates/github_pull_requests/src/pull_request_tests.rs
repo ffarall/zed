@@ -383,6 +383,55 @@ async fn test_overview_comment_and_review(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_diff_view_change_navigation(cx: &mut TestAppContext) {
+    let github = sample_github();
+    init_test(&github, cx);
+    let (workspace, cx) = open_workspace("main", cx).await;
+    let diff = open_diff(&workspace, cx);
+
+    let change_rows = diff.read_with(cx, |diff, cx| {
+        let snapshot = diff.rhs_editor(cx).read(cx).buffer().read(cx).snapshot(cx);
+        let mut rows: Vec<u32> = snapshot
+            .diff_hunks_in_range(multi_buffer::MultiBufferPoint::zero()..snapshot.max_point())
+            .map(|hunk| hunk.row_range.start.0)
+            .collect();
+        rows.dedup();
+        rows
+    });
+    assert_eq!(cursor_row(&diff, cx), 0);
+    // A change starting on the cursor's row is already shown, so the first move skips it.
+    let rows_below_cursor: Vec<u32> = change_rows.iter().copied().filter(|row| *row > 0).collect();
+    assert!(
+        rows_below_cursor.len() > 2,
+        "the sample pull request has several changes: {change_rows:?}"
+    );
+
+    for expected in &rows_below_cursor {
+        diff.update_in(cx, |diff, window, cx| diff.go_to_change(true, window, cx));
+        assert_eq!(cursor_row(&diff, cx), *expected);
+    }
+    // Like thread and file navigation, it stops at the last change instead of wrapping around.
+    diff.update_in(cx, |diff, window, cx| diff.go_to_change(true, window, cx));
+    assert_eq!(cursor_row(&diff, cx), change_rows[change_rows.len() - 1]);
+    diff.update_in(cx, |diff, window, cx| diff.go_to_change(false, window, cx));
+    assert_eq!(cursor_row(&diff, cx), change_rows[change_rows.len() - 2]);
+
+    // From the left side of the split view, navigation continues from the aligned row.
+    let lhs_editor = diff
+        .read_with(cx, |diff, cx| diff.lhs_editor(cx))
+        .expect("the diff is split by default");
+    lhs_editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([multi_buffer::MultiBufferPoint::zero()
+                ..multi_buffer::MultiBufferPoint::zero()])
+        });
+    });
+    diff.update_in(cx, |diff, window, cx| diff.go_to_change(true, window, cx));
+    assert_eq!(cursor_row(&diff, cx), rows_below_cursor[0]);
+}
+
+#[gpui::test]
 async fn test_diff_view_review_flow(cx: &mut TestAppContext) {
     let github = sample_github();
     init_test(&github, cx);
