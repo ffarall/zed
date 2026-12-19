@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    Addon, Anchor, DiffStyleControls, Editor, EditorEvent, EditorSettings, MultiBuffer, RowInfo,
+    Addon, Anchor, DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer, RowInfo,
     SelectionEffects, SplittableEditor,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
     scroll::Autoscroll,
@@ -66,6 +66,10 @@ actions!(
         GoToNextThread,
         /// Moves to the previous review thread in the pull request's changes.
         GoToPreviousThread,
+        /// Moves to the next change in the pull request's diff.
+        GoToNextChange,
+        /// Moves to the previous change in the pull request's diff.
+        GoToPreviousChange,
         /// Moves to the next changed file of the pull request.
         GoToNextFile,
         /// Moves to the previous changed file of the pull request.
@@ -1320,6 +1324,42 @@ impl PullRequestDiff {
         self.select_row(side, row, Autoscroll::top_relative(4.), window, cx);
     }
 
+    /// Moves to the next or previous change. Like threads and files, navigation stops at the
+    /// first and last changes.
+    pub(crate) fn go_to_change(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The changes' hunks belong to the right editor, so a cursor on the left side is
+        // compared through its aligned row.
+        let Some(editor) = self.side_editor(EditorSide::Rhs, cx) else {
+            return;
+        };
+        let layout = self.layout(cx);
+        let row = self
+            .cursor_position(&layout, cx)
+            .map_or(0, |(aligned_row, _, _)| aligned_row);
+        let direction = if forward {
+            Direction::Next
+        } else {
+            Direction::Prev
+        };
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            editor.go_to_hunk_before_or_after_position(
+                &snapshot,
+                Point::new(row, 0),
+                direction,
+                false,
+                window,
+                cx,
+            );
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+    }
+
     /// The paths of the pull request's changed files, in the order of the file list.
     fn ordered_paths(&self, cx: &App) -> Vec<SharedString> {
         let Some(files) = self.pull_request.read(cx).files() else {
@@ -1774,25 +1814,22 @@ impl PullRequestDiff {
                             ),
                     )
                     .child(
-                        IconButton::new("previous-thread", IconName::ArrowUp)
+                        IconButton::new("previous-change", IconName::ArrowUp)
                             .icon_size(IconSize::Small)
                             .tooltip(Tooltip::for_action_title(
-                                "Previous Review Thread",
-                                &GoToPreviousThread,
+                                "Previous Change",
+                                &GoToPreviousChange,
                             ))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.go_to_thread(false, window, cx)
+                                this.go_to_change(false, window, cx)
                             })),
                     )
                     .child(
-                        IconButton::new("next-thread", IconName::ArrowDown)
+                        IconButton::new("next-change", IconName::ArrowDown)
                             .icon_size(IconSize::Small)
-                            .tooltip(Tooltip::for_action_title(
-                                "Next Review Thread",
-                                &GoToNextThread,
-                            ))
+                            .tooltip(Tooltip::for_action_title("Next Change", &GoToNextChange))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.go_to_thread(true, window, cx)
+                                this.go_to_change(true, window, cx)
                             })),
                     )
                     .child(
@@ -2934,6 +2971,12 @@ impl Render for PullRequestDiff {
             }))
             .on_action(cx.listener(|this, _: &GoToPreviousThread, window, cx| {
                 this.go_to_thread(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToNextChange, window, cx| {
+                this.go_to_change(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToPreviousChange, window, cx| {
+                this.go_to_change(false, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &GoToNextFile, window, cx| this.go_to_file(true, window, cx)),

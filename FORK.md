@@ -36,7 +36,8 @@ Shows a pull request's description, timeline, checks, reviewers, assignees, labe
 - Git change markers are shown in the scrollbar.
 - Review threads, pending review drafts, suggested changes, replies, and resolving or unresolving threads all happen inline. Comments on old lines are shown on the left side and the rest on the right.
 - The gutter comment button (drag to select several lines) is only offered on lines GitHub accepts comments on: the diff's hunks plus three lines of context around them.
-- Thread and file navigation stop at the first and last item instead of wrapping around. In a single-file tab, thread navigation stays within that file, and file navigation opens the adjacent file in the panel's order.
+- The ↑ and ↓ buttons move to the previous and next change, like VS Code's diff editor. Review threads are navigated with the `GoToNextThread` and `GoToPreviousThread` actions.
+- Change, thread and file navigation stop at the first and last item instead of wrapping around. In a single-file tab, thread navigation stays within that file, and file navigation opens the adjacent file in the panel's order.
 
 ### Other pull request features
 
@@ -72,6 +73,7 @@ None of these have default key bindings. The command palette shows them as, for 
 | `pull_requests::Refresh` | Reloads pull requests from GitHub |
 | `pull_requests::CheckoutDefaultBranch` | Switches back to the repository's default branch |
 | `pull_requests::GoToNextThread` / `GoToPreviousThread` | Moves to the next or previous review thread |
+| `pull_requests::GoToNextChange` / `GoToPreviousChange` | Moves to the next or previous change, like the diff tab's ↓ and ↑ buttons |
 | `pull_requests::GoToNextFile` / `GoToPreviousFile` | Moves to the next or previous changed file |
 
 ## Git panel and file diffs
